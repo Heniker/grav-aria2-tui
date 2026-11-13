@@ -81,9 +81,10 @@ async fn main() -> Result<()> {
         pending_magnet_tags: std::collections::HashMap::new(),
         action_rx,
         worker_tx,
+        state_dirty: false,
     };
 
-    tokio::spawn(async move {
+    let worker_handle = tokio::spawn(async move {
         worker.run().await;
     });
 
@@ -127,9 +128,9 @@ async fn main() -> Result<()> {
         crossterm::cursor::Show
     );
 
-    // Signal worker to shut down aria2c and wait briefly
+    // Signal worker to shut down aria2c and wait for completion
     let _ = action_tx.send(Action::Quit).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = worker_handle.await;
 
     res
 }
@@ -159,12 +160,18 @@ async fn run_app(
         terminal.draw(|f| ui::render(f, app))?;
 
         if crossterm::event::poll(Duration::from_millis(40))? {
-            if let Event::Key(key) = crossterm::event::read()? {
-                // On Windows, ignore key-release events
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match crossterm::event::read()? {
+                Event::Key(key) => {
+                    // On Windows, ignore key-release events
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    input::handle_key_event(app, key.code, key.modifiers).await;
                 }
-                input::handle_key_event(app, key.code, key.modifiers).await;
+                Event::Paste(text) => {
+                    input::handle_paste_event(app, &text).await;
+                }
+                _ => {}
             }
         }
     }

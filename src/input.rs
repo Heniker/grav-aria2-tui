@@ -1,7 +1,96 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::app::{Action, App, Modal};
-use crate::utils::{clean_path_str, strip_quotes};
+use crate::utils::{clean_path_str, parse_tag_string, strip_quotes};
+
+fn insert_char_at(s: &mut String, pos: &mut usize, c: char) {
+    let char_count = s.chars().count();
+    *pos = (*pos).min(char_count);
+    let byte_idx = s.char_indices().nth(*pos).map(|(i, _)| i).unwrap_or(s.len());
+    s.insert(byte_idx, c);
+    *pos += 1;
+}
+
+fn backspace_at(s: &mut String, pos: &mut usize) {
+    let char_count = s.chars().count();
+    *pos = (*pos).min(char_count);
+    if *pos > 0 {
+        *pos -= 1;
+        if let Some((byte_idx, _)) = s.char_indices().nth(*pos) {
+            s.remove(byte_idx);
+        }
+    }
+}
+
+fn delete_at(s: &mut String, pos: usize) {
+    let char_count = s.chars().count();
+    if pos < char_count {
+        if let Some((byte_idx, _)) = s.char_indices().nth(pos) {
+            s.remove(byte_idx);
+        }
+    }
+}
+
+fn insert_str_at(s: &mut String, pos: &mut usize, text: &str) {
+    let clean: String = text.chars().filter(|c| !c.is_control() || *c == '\t').collect();
+    let char_count = s.chars().count();
+    *pos = (*pos).min(char_count);
+    let byte_idx = s.char_indices().nth(*pos).map(|(i, _)| i).unwrap_or(s.len());
+    s.insert_str(byte_idx, &clean);
+    *pos += clean.chars().count();
+}
+
+/// Handles bracketed paste events delivered from the terminal.
+pub async fn handle_paste_event(app: &mut App, text: &str) {
+    match &mut app.modal {
+        Modal::AddTorrent {
+            path_or_magnet,
+            tags,
+            active_field,
+            cursor_pos,
+        } => {
+            if *active_field == 0 {
+                insert_str_at(path_or_magnet, cursor_pos, text);
+            } else {
+                insert_str_at(tags, cursor_pos, text);
+            }
+        }
+        Modal::EditTags { tags, cursor_pos, .. } => {
+            insert_str_at(tags, cursor_pos, text);
+        }
+        Modal::TorrentOptions {
+            max_download_limit,
+            max_upload_limit,
+            seed_ratio,
+            seed_time,
+            active_field,
+            cursor_pos,
+            ..
+        } => match *active_field {
+            0 => insert_str_at(max_download_limit, cursor_pos, text),
+            1 => insert_str_at(max_upload_limit, cursor_pos, text),
+            2 => insert_str_at(seed_ratio, cursor_pos, text),
+            3 => insert_str_at(seed_time, cursor_pos, text),
+            _ => {}
+        },
+        Modal::GlobalOptions {
+            max_overall_download_limit,
+            max_overall_upload_limit,
+            default_seed_ratio,
+            default_seed_time,
+            active_field,
+            cursor_pos,
+            ..
+        } => match *active_field {
+            0 => insert_str_at(max_overall_download_limit, cursor_pos, text),
+            1 => insert_str_at(max_overall_upload_limit, cursor_pos, text),
+            2 => insert_str_at(default_seed_ratio, cursor_pos, text),
+            3 => insert_str_at(default_seed_time, cursor_pos, text),
+            _ => {}
+        },
+        _ => {}
+    }
+}
 
 /// Dispatches a key-press to the appropriate modal or main-view handler.
 pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModifiers) {
@@ -70,15 +159,18 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             }
             KeyCode::Char('t') => {
                 if let Some(item) = app.selected_torrent() {
+                    let tags_str = item.tags.join(", ");
+                    let cursor_pos = tags_str.chars().count();
                     app.modal = Modal::EditTags {
                         info_hash: item.info_hash.clone(),
-                        tags: item.tags.join(", "),
-                        cursor_pos: 0,
+                        tags: tags_str,
+                        cursor_pos,
                     };
                 }
             }
             KeyCode::Char('o') => {
                 if let Some(item) = app.selected_torrent() {
+                    let cursor_pos = item.max_download_limit.chars().count();
                     app.modal = Modal::TorrentOptions {
                         info_hash: item.info_hash.clone(),
                         max_download_limit: item.max_download_limit.clone(),
@@ -86,18 +178,19 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                         seed_ratio: item.seed_ratio.clone(),
                         seed_time: item.seed_time.clone(),
                         active_field: 0,
-                        cursor_pos: 0,
+                        cursor_pos,
                     };
                 }
             }
             KeyCode::Char('g') => {
+                let cursor_pos = app.global_limits.max_overall_download_limit.chars().count();
                 app.modal = Modal::GlobalOptions {
-                    max_overall_download_limit: app.global_dl_limit.clone(),
-                    max_overall_upload_limit: app.global_ul_limit.clone(),
-                    default_seed_ratio: "1.0".to_string(),
-                    default_seed_time: "0".to_string(),
+                    max_overall_download_limit: app.global_limits.max_overall_download_limit.clone(),
+                    max_overall_upload_limit: app.global_limits.max_overall_upload_limit.clone(),
+                    default_seed_ratio: app.global_limits.default_seed_ratio.clone(),
+                    default_seed_time: app.global_limits.default_seed_time.clone(),
                     active_field: 0,
-                    cursor_pos: 0,
+                    cursor_pos,
                 };
             }
             KeyCode::Char('v') => {
@@ -136,16 +229,47 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             path_or_magnet,
             tags,
             active_field,
-            ..
+            cursor_pos,
         } => match code {
             KeyCode::Esc => {
                 app.modal = Modal::None;
             }
             KeyCode::Tab | KeyCode::Down => {
                 *active_field = (*active_field + 1) % 2;
+                *cursor_pos = if *active_field == 0 {
+                    path_or_magnet.chars().count()
+                } else {
+                    tags.chars().count()
+                };
             }
             KeyCode::BackTab | KeyCode::Up => {
                 *active_field = if *active_field == 0 { 1 } else { 0 };
+                *cursor_pos = if *active_field == 0 {
+                    path_or_magnet.chars().count()
+                } else {
+                    tags.chars().count()
+                };
+            }
+            KeyCode::Left => {
+                *cursor_pos = cursor_pos.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let max_len = if *active_field == 0 {
+                    path_or_magnet.chars().count()
+                } else {
+                    tags.chars().count()
+                };
+                *cursor_pos = (*cursor_pos + 1).min(max_len);
+            }
+            KeyCode::Home => {
+                *cursor_pos = 0;
+            }
+            KeyCode::End => {
+                *cursor_pos = if *active_field == 0 {
+                    path_or_magnet.chars().count()
+                } else {
+                    tags.chars().count()
+                };
             }
             KeyCode::Enter => {
                 let target = path_or_magnet.trim().to_string();
@@ -154,11 +278,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 } else {
                     clean_path_str(&strip_quotes(&target))
                 };
-                let tag_list: Vec<String> = tags
-                    .split(',')
-                    .map(|t| t.trim().to_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
+                let tag_list = parse_tag_string(tags);
 
                 if clean.starts_with("magnet:") {
                     let _ = app
@@ -181,16 +301,23 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             }
             KeyCode::Backspace => {
                 if *active_field == 0 {
-                    path_or_magnet.pop();
+                    backspace_at(path_or_magnet, cursor_pos);
                 } else {
-                    tags.pop();
+                    backspace_at(tags, cursor_pos);
+                }
+            }
+            KeyCode::Delete => {
+                if *active_field == 0 {
+                    delete_at(path_or_magnet, *cursor_pos);
+                } else {
+                    delete_at(tags, *cursor_pos);
                 }
             }
             KeyCode::Char(c) => {
                 if *active_field == 0 {
-                    path_or_magnet.push(c);
+                    insert_char_at(path_or_magnet, cursor_pos, c);
                 } else {
-                    tags.push(c);
+                    insert_char_at(tags, cursor_pos, c);
                 }
             }
             _ => {}
@@ -255,16 +382,24 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
         // -----------------------------------------------------------------
         // Edit tags modal
         // -----------------------------------------------------------------
-        Modal::EditTags { info_hash, tags, .. } => match code {
+        Modal::EditTags { info_hash, tags, cursor_pos } => match code {
             KeyCode::Esc => {
                 app.modal = Modal::None;
             }
+            KeyCode::Left => {
+                *cursor_pos = cursor_pos.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                *cursor_pos = (*cursor_pos + 1).min(tags.chars().count());
+            }
+            KeyCode::Home => {
+                *cursor_pos = 0;
+            }
+            KeyCode::End => {
+                *cursor_pos = tags.chars().count();
+            }
             KeyCode::Enter => {
-                let tag_list: Vec<String> = tags
-                    .split(',')
-                    .map(|t| t.trim().to_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
+                let tag_list = parse_tag_string(tags);
                 let _ = app
                     .action_tx
                     .send(Action::UpdateTags {
@@ -275,10 +410,13 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 app.modal = Modal::None;
             }
             KeyCode::Backspace => {
-                tags.pop();
+                backspace_at(tags, cursor_pos);
+            }
+            KeyCode::Delete => {
+                delete_at(tags, *cursor_pos);
             }
             KeyCode::Char(c) => {
-                tags.push(c);
+                insert_char_at(tags, cursor_pos, c);
             }
             _ => {}
         },
@@ -293,46 +431,89 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             seed_ratio,
             seed_time,
             active_field,
-            ..
-        } => match code {
-            KeyCode::Esc => {
-                app.modal = Modal::None;
-            }
-            KeyCode::Tab | KeyCode::Down => {
-                *active_field = (*active_field + 1) % 4;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                *active_field = (*active_field + 3) % 4;
-            }
-            KeyCode::Enter => {
-                let _ = app
-                    .action_tx
-                    .send(Action::UpdateTorrentOptions {
-                        info_hash: info_hash.clone(),
-                        max_dl: max_download_limit.trim().to_string(),
-                        max_ul: max_upload_limit.trim().to_string(),
-                        ratio: seed_ratio.trim().to_string(),
-                        time: seed_time.trim().to_string(),
-                    })
-                    .await;
-                app.modal = Modal::None;
-            }
-            KeyCode::Backspace => match *active_field {
-                0 => { max_download_limit.pop(); }
-                1 => { max_upload_limit.pop(); }
-                2 => { seed_ratio.pop(); }
-                3 => { seed_time.pop(); }
+            cursor_pos,
+        } => {
+            let field_len = match *active_field {
+                0 => max_download_limit.chars().count(),
+                1 => max_upload_limit.chars().count(),
+                2 => seed_ratio.chars().count(),
+                3 => seed_time.chars().count(),
+                _ => 0,
+            };
+
+            match code {
+                KeyCode::Esc => {
+                    app.modal = Modal::None;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    *active_field = (*active_field + 1) % 4;
+                    *cursor_pos = match *active_field {
+                        0 => max_download_limit.chars().count(),
+                        1 => max_upload_limit.chars().count(),
+                        2 => seed_ratio.chars().count(),
+                        3 => seed_time.chars().count(),
+                        _ => 0,
+                    };
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    *active_field = (*active_field + 3) % 4;
+                    *cursor_pos = match *active_field {
+                        0 => max_download_limit.chars().count(),
+                        1 => max_upload_limit.chars().count(),
+                        2 => seed_ratio.chars().count(),
+                        3 => seed_time.chars().count(),
+                        _ => 0,
+                    };
+                }
+                KeyCode::Left => {
+                    *cursor_pos = cursor_pos.saturating_sub(1);
+                }
+                KeyCode::Right => {
+                    *cursor_pos = (*cursor_pos + 1).min(field_len);
+                }
+                KeyCode::Home => {
+                    *cursor_pos = 0;
+                }
+                KeyCode::End => {
+                    *cursor_pos = field_len;
+                }
+                KeyCode::Enter => {
+                    let _ = app
+                        .action_tx
+                        .send(Action::UpdateTorrentOptions {
+                            info_hash: info_hash.clone(),
+                            max_dl: max_download_limit.trim().to_string(),
+                            max_ul: max_upload_limit.trim().to_string(),
+                            ratio: seed_ratio.trim().to_string(),
+                            time: seed_time.trim().to_string(),
+                        })
+                        .await;
+                    app.modal = Modal::None;
+                }
+                KeyCode::Backspace => match *active_field {
+                    0 => backspace_at(max_download_limit, cursor_pos),
+                    1 => backspace_at(max_upload_limit, cursor_pos),
+                    2 => backspace_at(seed_ratio, cursor_pos),
+                    3 => backspace_at(seed_time, cursor_pos),
+                    _ => {}
+                },
+                KeyCode::Delete => match *active_field {
+                    0 => delete_at(max_download_limit, *cursor_pos),
+                    1 => delete_at(max_upload_limit, *cursor_pos),
+                    2 => delete_at(seed_ratio, *cursor_pos),
+                    3 => delete_at(seed_time, *cursor_pos),
+                    _ => {}
+                },
+                KeyCode::Char(c) => match *active_field {
+                    0 => insert_char_at(max_download_limit, cursor_pos, c),
+                    1 => insert_char_at(max_upload_limit, cursor_pos, c),
+                    2 => insert_char_at(seed_ratio, cursor_pos, c),
+                    3 => insert_char_at(seed_time, cursor_pos, c),
+                    _ => {}
+                },
                 _ => {}
-            },
-            KeyCode::Char(c) => match *active_field {
-                0 => max_download_limit.push(c),
-                1 => max_upload_limit.push(c),
-                2 => seed_ratio.push(c),
-                3 => seed_time.push(c),
-                _ => {}
-            },
-            _ => {}
-        },
+            }
+        }
 
         // -----------------------------------------------------------------
         // Global options modal
@@ -343,45 +524,88 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             default_seed_ratio,
             default_seed_time,
             active_field,
-            ..
-        } => match code {
-            KeyCode::Esc => {
-                app.modal = Modal::None;
-            }
-            KeyCode::Tab | KeyCode::Down => {
-                *active_field = (*active_field + 1) % 4;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                *active_field = (*active_field + 3) % 4;
-            }
-            KeyCode::Enter => {
-                let _ = app
-                    .action_tx
-                    .send(Action::UpdateGlobalOptions {
-                        max_dl: max_overall_download_limit.trim().to_string(),
-                        max_ul: max_overall_upload_limit.trim().to_string(),
-                        ratio: default_seed_ratio.trim().to_string(),
-                        time: default_seed_time.trim().to_string(),
-                    })
-                    .await;
-                app.modal = Modal::None;
-            }
-            KeyCode::Backspace => match *active_field {
-                0 => { max_overall_download_limit.pop(); }
-                1 => { max_overall_upload_limit.pop(); }
-                2 => { default_seed_ratio.pop(); }
-                3 => { default_seed_time.pop(); }
+            cursor_pos,
+        } => {
+            let field_len = match *active_field {
+                0 => max_overall_download_limit.chars().count(),
+                1 => max_overall_upload_limit.chars().count(),
+                2 => default_seed_ratio.chars().count(),
+                3 => default_seed_time.chars().count(),
+                _ => 0,
+            };
+
+            match code {
+                KeyCode::Esc => {
+                    app.modal = Modal::None;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    *active_field = (*active_field + 1) % 4;
+                    *cursor_pos = match *active_field {
+                        0 => max_overall_download_limit.chars().count(),
+                        1 => max_overall_upload_limit.chars().count(),
+                        2 => default_seed_ratio.chars().count(),
+                        3 => default_seed_time.chars().count(),
+                        _ => 0,
+                    };
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    *active_field = (*active_field + 3) % 4;
+                    *cursor_pos = match *active_field {
+                        0 => max_overall_download_limit.chars().count(),
+                        1 => max_overall_upload_limit.chars().count(),
+                        2 => default_seed_ratio.chars().count(),
+                        3 => default_seed_time.chars().count(),
+                        _ => 0,
+                    };
+                }
+                KeyCode::Left => {
+                    *cursor_pos = cursor_pos.saturating_sub(1);
+                }
+                KeyCode::Right => {
+                    *cursor_pos = (*cursor_pos + 1).min(field_len);
+                }
+                KeyCode::Home => {
+                    *cursor_pos = 0;
+                }
+                KeyCode::End => {
+                    *cursor_pos = field_len;
+                }
+                KeyCode::Enter => {
+                    let _ = app
+                        .action_tx
+                        .send(Action::UpdateGlobalOptions {
+                            max_dl: max_overall_download_limit.trim().to_string(),
+                            max_ul: max_overall_upload_limit.trim().to_string(),
+                            ratio: default_seed_ratio.trim().to_string(),
+                            time: default_seed_time.trim().to_string(),
+                        })
+                        .await;
+                    app.modal = Modal::None;
+                }
+                KeyCode::Backspace => match *active_field {
+                    0 => backspace_at(max_overall_download_limit, cursor_pos),
+                    1 => backspace_at(max_overall_upload_limit, cursor_pos),
+                    2 => backspace_at(default_seed_ratio, cursor_pos),
+                    3 => backspace_at(default_seed_time, cursor_pos),
+                    _ => {}
+                },
+                KeyCode::Delete => match *active_field {
+                    0 => delete_at(max_overall_download_limit, *cursor_pos),
+                    1 => delete_at(max_overall_upload_limit, *cursor_pos),
+                    2 => delete_at(default_seed_ratio, *cursor_pos),
+                    3 => delete_at(default_seed_time, *cursor_pos),
+                    _ => {}
+                },
+                KeyCode::Char(c) => match *active_field {
+                    0 => insert_char_at(max_overall_download_limit, cursor_pos, c),
+                    1 => insert_char_at(max_overall_upload_limit, cursor_pos, c),
+                    2 => insert_char_at(default_seed_ratio, cursor_pos, c),
+                    3 => insert_char_at(default_seed_time, cursor_pos, c),
+                    _ => {}
+                },
                 _ => {}
-            },
-            KeyCode::Char(c) => match *active_field {
-                0 => max_overall_download_limit.push(c),
-                1 => max_overall_upload_limit.push(c),
-                2 => default_seed_ratio.push(c),
-                3 => default_seed_time.push(c),
-                _ => {}
-            },
-            _ => {}
-        },
+            }
+        }
 
         // -----------------------------------------------------------------
         // Delete confirmation modal

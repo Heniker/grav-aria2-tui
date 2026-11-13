@@ -120,8 +120,8 @@ grav-aria2-tui
 # Specify an external downloads directory
 grav-aria2-tui -d /mnt/storage/downloads
 
-# Connect to an existing aria2c daemon with an RPC secret token
-grav-aria2-tui -d "D:\Downloads" --rpc-url "http://127.0.0.1:6800/jsonrpc" --rpc-secret "my-secret-token"
+# Run with a custom RPC port and secret token for the managed daemon
+grav-aria2-tui -d "D:\Downloads" --rpc-url "http://127.0.0.1:6810/jsonrpc" --rpc-secret "my-secret-token"
 
 # Specify a custom path to the aria2c binary
 grav-aria2-tui --aria2-bin "C:\Tools\aria2\aria2c.exe"

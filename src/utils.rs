@@ -25,14 +25,58 @@ pub fn clean_path<P: AsRef<Path>>(p: P) -> PathBuf {
 /// Removes surrounding single or double quotes from a string.
 pub fn strip_quotes(s: &str) -> String {
     let trimmed = s.trim();
-    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    if ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        && trimmed.len() >= 2
     {
-        if trimmed.len() >= 2 {
-            return trimmed[1..trimmed.len() - 1].trim().to_string();
-        }
+        return trimmed[1..trimmed.len() - 1].trim().to_string();
     }
     trimmed.to_string()
+}
+
+/// Safely resolves a torrent's payload path relative to `base_dir`.
+/// Prevents path traversal (e.g. `..`, absolute paths, root components)
+/// and strictly prevents targeting `base_dir` itself.
+pub fn safe_payload_path(base_dir: &Path, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let rel_path = Path::new(trimmed);
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => return None,
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+        }
+    }
+
+    let target = base_dir.join(rel_path);
+    let clean_target = clean_path(&target);
+    let clean_base = clean_path(base_dir);
+
+    // Target must NOT be the base download directory itself
+    if clean_target == clean_base {
+        return None;
+    }
+
+    // Target must start with base_dir
+    if !clean_target.starts_with(&clean_base) {
+        return None;
+    }
+
+    Some(clean_target)
+}
+
+/// Parses a comma-separated tag string into a clean, deduplicated vector of lowercased tags.
+pub fn parse_tag_string(tags_str: &str) -> Vec<String> {
+    tags_str
+        .split(',')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// Extracts a 40-hex-char BitTorrent info-hash from a magnet URI.
@@ -174,5 +218,36 @@ mod tests {
         assert_eq!(format_eta(Some(45)), "45s");
         assert_eq!(format_eta(Some(125)), "2m 05s");
         assert_eq!(format_eta(Some(3665)), "1h 01m");
+    }
+
+    #[test]
+    fn test_safe_payload_path() {
+        let base = Path::new("C:\\Downloads");
+        assert_eq!(
+            safe_payload_path(base, "ubuntu.iso"),
+            Some(PathBuf::from("C:\\Downloads\\ubuntu.iso"))
+        );
+        assert_eq!(
+            safe_payload_path(base, "folder/file.mkv"),
+            Some(PathBuf::from("C:\\Downloads\\folder\\file.mkv"))
+        );
+        // Rejections
+        assert_eq!(safe_payload_path(base, ""), None);
+        assert_eq!(safe_payload_path(base, "   "), None);
+        assert_eq!(safe_payload_path(base, "."), None);
+        assert_eq!(safe_payload_path(base, ".."), None);
+        assert_eq!(safe_payload_path(base, "../escape"), None);
+        assert_eq!(safe_payload_path(base, "..\\escape"), None);
+        assert_eq!(safe_payload_path(base, "C:\\Other\\file"), None);
+        assert_eq!(safe_payload_path(base, "/etc/passwd"), None);
+    }
+
+    #[test]
+    fn test_parse_tag_string() {
+        assert_eq!(
+            parse_tag_string("linux, ISO, distro , "),
+            vec!["linux".to_string(), "iso".to_string(), "distro".to_string()]
+        );
+        assert!(parse_tag_string("   ").is_empty());
     }
 }

@@ -236,8 +236,7 @@ pub enum WorkerMessage {
     SyncUpdate {
         items: Vec<TorrentItem>,
         global_stat: GlobalStat,
-        global_dl_limit: String,
-        global_ul_limit: String,
+        global_limits: crate::state::GlobalLimitsConfig,
     },
     FilesLoaded {
         info_hash: String,
@@ -268,8 +267,7 @@ pub struct App {
     /// Sorted, deduplicated tag list; always starts with "All". Updated on every SyncUpdate.
     tag_cache: Vec<String>,
     pub global_stat: GlobalStat,
-    pub global_dl_limit: String,
-    pub global_ul_limit: String,
+    pub global_limits: crate::state::GlobalLimitsConfig,
     pub modal: Modal,
     pub should_quit: bool,
     pub action_tx: Sender<Action>,
@@ -289,8 +287,7 @@ impl App {
             tag_filter_index: 0,
             tag_cache: vec!["All".to_string()],
             global_stat: GlobalStat::default(),
-            global_dl_limit: "0".to_string(),
-            global_ul_limit: "0".to_string(),
+            global_limits: crate::state::GlobalLimitsConfig::default(),
             modal: Modal::None,
             should_quit: false,
             action_tx,
@@ -387,13 +384,11 @@ impl App {
             WorkerMessage::SyncUpdate {
                 items,
                 global_stat,
-                global_dl_limit,
-                global_ul_limit,
+                global_limits,
             } => {
                 self.items = items;
                 self.global_stat = global_stat;
-                self.global_dl_limit = global_dl_limit;
-                self.global_ul_limit = global_ul_limit;
+                self.global_limits = global_limits;
                 self.rebuild_tag_cache();
 
                 // Clamp selection if the filtered list shrank
@@ -590,5 +585,30 @@ mod tests {
         app.next_tag_filter();
         assert_eq!(app.filtered_items().len(), 1);
         assert_eq!(app.filtered_items()[0].name, "Game B");
+    }
+
+    #[test]
+    fn test_sync_update_preserves_global_limits() {
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(10);
+        let (_worker_tx, worker_rx) = tokio::sync::mpsc::channel(10);
+        let mut app = App::new(PathBuf::from("."), action_tx, worker_rx);
+
+        let custom_limits = crate::state::GlobalLimitsConfig {
+            max_overall_download_limit: "10M".to_string(),
+            max_overall_upload_limit: "2M".to_string(),
+            default_seed_ratio: "2.5".to_string(),
+            default_seed_time: "120".to_string(),
+        };
+
+        app.apply_worker_message(WorkerMessage::SyncUpdate {
+            items: Vec::new(),
+            global_stat: GlobalStat::default(),
+            global_limits: custom_limits.clone(),
+        });
+
+        assert_eq!(app.global_limits.max_overall_download_limit, "10M");
+        assert_eq!(app.global_limits.max_overall_upload_limit, "2M");
+        assert_eq!(app.global_limits.default_seed_ratio, "2.5");
+        assert_eq!(app.global_limits.default_seed_time, "120");
     }
 }

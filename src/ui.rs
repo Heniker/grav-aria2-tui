@@ -62,7 +62,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" (lim: {})", app.global_dl_limit),
+            format!(" (lim: {})", app.global_limits.max_overall_download_limit),
             Style::default().fg(Color::DarkGray),
         ),
         Span::raw("  "),
@@ -74,7 +74,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" (lim: {})", app.global_ul_limit),
+            format!(" (lim: {})", app.global_limits.max_overall_upload_limit),
             Style::default().fg(Color::DarkGray),
         ),
         Span::raw(" "),
@@ -117,6 +117,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
 
 fn render_table(f: &mut Frame, app: &App, area: Rect) {
     let filtered_items = app.filtered_items();
+    let total_count = filtered_items.len();
 
     let header = Row::new(vec![
         "Name",
@@ -136,91 +137,110 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
     )
     .bottom_margin(0);
 
-    let rows: Vec<Row> = filtered_items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let is_selected = idx == app.selected_index;
+    // Borders (2 lines) + Table Header (1 line) = 3 lines overhead
+    let visible_rows = (area.height.saturating_sub(3) as usize).max(1);
 
-            let (status_text, status_style) = match item.status {
-                TorrentStatus::Downloading => (
-                    "Downloading",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                TorrentStatus::Seeding => (
-                    "Seeding",
-                    Style::default()
-                        .fg(Color::LightBlue)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                TorrentStatus::Paused => ("Paused", Style::default().fg(Color::Yellow)),
-                TorrentStatus::FetchingMetadata => (
-                    "Fetching Metadata...",
-                    Style::default().fg(Color::Magenta),
-                ),
-                TorrentStatus::SelectFiles => (
-                    "Select Files (f)",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                TorrentStatus::StoppedSaved => {
-                    ("Stopped (Saved)", Style::default().fg(Color::DarkGray))
+    let start_idx = if total_count <= visible_rows {
+        0
+    } else if app.selected_index >= visible_rows {
+        (app.selected_index + 1)
+            .saturating_sub(visible_rows)
+            .min(total_count.saturating_sub(visible_rows))
+    } else {
+        0
+    };
+    let end_idx = (start_idx + visible_rows).min(total_count);
+
+    let rows: Vec<Row> = if total_count == 0 {
+        Vec::new()
+    } else {
+        filtered_items[start_idx..end_idx]
+            .iter()
+            .enumerate()
+            .map(|(rel_idx, item)| {
+                let actual_idx = start_idx + rel_idx;
+                let is_selected = actual_idx == app.selected_index;
+
+                let (status_text, status_style) = match item.status {
+                    TorrentStatus::Downloading => (
+                        "Downloading",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    TorrentStatus::Seeding => (
+                        "Seeding",
+                        Style::default()
+                            .fg(Color::LightBlue)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    TorrentStatus::Paused => ("Paused", Style::default().fg(Color::Yellow)),
+                    TorrentStatus::FetchingMetadata => (
+                        "Fetching Metadata...",
+                        Style::default().fg(Color::Magenta),
+                    ),
+                    TorrentStatus::SelectFiles => (
+                        "Select Files (f)",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    TorrentStatus::StoppedSaved => {
+                        ("Stopped (Saved)", Style::default().fg(Color::DarkGray))
+                    }
+                    TorrentStatus::Error => {
+                        ("Error", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                    }
+                };
+
+                let progress_str = if item.status == TorrentStatus::FetchingMetadata {
+                    "-".to_string()
+                } else {
+                    format!("{:.1}%", item.progress_pct())
+                };
+
+                let tags_str = if item.tags.is_empty() {
+                    "-".to_string()
+                } else {
+                    item.tags.join(",")
+                };
+
+                let size_str = if item.size_bytes == 0 {
+                    "-".to_string()
+                } else {
+                    format_bytes(item.size_bytes)
+                };
+
+                let dl_spd_str = format_speed(item.download_speed);
+                let ul_spd_str = format_speed(item.upload_speed);
+                let ratio_str = format!("{:.2}", item.ratio());
+                let eta_str = format_eta(item.eta_seconds());
+
+                let row = Row::new(vec![
+                    Span::raw(truncate_str(&item.name, 45)),
+                    Span::raw(truncate_str(&tags_str, 15)),
+                    Span::raw(size_str),
+                    Span::raw(progress_str),
+                    Span::styled(status_text, status_style),
+                    Span::raw(dl_spd_str),
+                    Span::raw(ul_spd_str),
+                    Span::raw(ratio_str),
+                    Span::raw(eta_str),
+                ]);
+
+                if is_selected {
+                    row.style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    row
                 }
-                TorrentStatus::Error => {
-                    ("Error", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-                }
-            };
-
-            let progress_str = if item.status == TorrentStatus::FetchingMetadata {
-                "-".to_string()
-            } else {
-                format!("{:.1}%", item.progress_pct())
-            };
-
-            let tags_str = if item.tags.is_empty() {
-                "-".to_string()
-            } else {
-                item.tags.join(",")
-            };
-
-            let size_str = if item.size_bytes == 0 {
-                "-".to_string()
-            } else {
-                format_bytes(item.size_bytes)
-            };
-
-            let dl_spd_str = format_speed(item.download_speed);
-            let ul_spd_str = format_speed(item.upload_speed);
-            let ratio_str = format!("{:.2}", item.ratio());
-            let eta_str = format_eta(item.eta_seconds());
-
-            let row = Row::new(vec![
-                Span::raw(truncate_str(&item.name, 45)),
-                Span::raw(truncate_str(&tags_str, 15)),
-                Span::raw(size_str),
-                Span::raw(progress_str),
-                Span::styled(status_text, status_style),
-                Span::raw(dl_spd_str),
-                Span::raw(ul_spd_str),
-                Span::raw(ratio_str),
-                Span::raw(eta_str),
-            ]);
-
-            if is_selected {
-                row.style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                row
-            }
-        })
-        .collect();
+            })
+            .collect()
+    };
 
     let widths = [
         Constraint::Percentage(32), // Name
@@ -234,12 +254,18 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(9),      // ETA
     ];
 
+    let title = if total_count > 0 {
+        format!(" BitTorrent Tasks [{}/{}] ", app.selected_index + 1, total_count)
+    } else {
+        " BitTorrent Tasks ".to_string()
+    };
+
     let table = Table::new(rows, widths)
         .header(header)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" BitTorrent Tasks ")
+                .title(title)
                 .border_style(Style::default().fg(Color::Blue)),
         );
 
@@ -336,6 +362,41 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_input_line(text: &str, cursor_pos: usize, is_active: bool) -> Line<'static> {
+    if !is_active {
+        return Line::from(vec![
+            Span::raw("> "),
+            Span::styled(text.to_string(), Style::default().fg(Color::Cyan)),
+        ]);
+    }
+
+    let char_count = text.chars().count();
+    let pos = cursor_pos.min(char_count);
+
+    let before: String = text.chars().take(pos).collect();
+    let cursor_char: String = text.chars().skip(pos).take(1).collect();
+    let after: String = text.chars().skip(pos + 1).collect();
+
+    let display_cursor = if cursor_char.is_empty() {
+        " ".to_string()
+    } else {
+        cursor_char
+    };
+
+    Line::from(vec![
+        Span::raw("> "),
+        Span::styled(before, Style::default().fg(Color::Cyan)),
+        Span::styled(
+            display_cursor,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(after, Style::default().fg(Color::Cyan)),
+    ])
+}
+
 fn render_modal(f: &mut Frame, app: &App) {
     match &app.modal {
         Modal::None => {}
@@ -343,7 +404,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             path_or_magnet,
             tags,
             active_field,
-            ..
+            cursor_pos,
         } => {
             let area = centered_rect(65, 30, f.area());
             f.render_widget(Clear, area);
@@ -377,29 +438,13 @@ fn render_modal(f: &mut Frame, app: &App) {
 
             let p0 = Paragraph::new(vec![
                 Line::from(Span::styled("File path or magnet: URI:", f0_style)),
-                Line::from(vec![
-                    Span::raw("> "),
-                    Span::styled(path_or_magnet, Style::default().fg(Color::Cyan)),
-                    if *active_field == 0 {
-                        Span::styled("█", Style::default().fg(Color::Yellow))
-                    } else {
-                        Span::raw("")
-                    },
-                ]),
+                render_input_line(path_or_magnet, *cursor_pos, *active_field == 0),
             ]);
             f.render_widget(p0, chunks[0]);
 
             let p1 = Paragraph::new(vec![
                 Line::from(Span::styled("Initial tags (comma-separated, optional):", f1_style)),
-                Line::from(vec![
-                    Span::raw("> "),
-                    Span::styled(tags, Style::default().fg(Color::Cyan)),
-                    if *active_field == 1 {
-                        Span::styled("█", Style::default().fg(Color::Yellow))
-                    } else {
-                        Span::raw("")
-                    },
-                ]),
+                render_input_line(tags, *cursor_pos, *active_field == 1),
             ]);
             f.render_widget(p1, chunks[1]);
 
@@ -444,8 +489,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             let end_idx = (start_idx + visible_height).min(total_files);
 
             let mut lines = Vec::new();
-            for i in start_idx..end_idx {
-                let file = &files[i];
+            for (i, file) in files.iter().enumerate().take(end_idx).skip(start_idx) {
                 let is_cur = i == *selected_index;
                 let check = if file.selected { "[x]" } else { "[ ]" };
                 let size_str = format_bytes(file.length);
@@ -493,7 +537,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             ]);
             f.render_widget(legend, chunks[1]);
         }
-        Modal::EditTags { tags, .. } => {
+        Modal::EditTags { tags, cursor_pos, .. } => {
             let area = centered_rect(55, 20, f.area());
             f.render_widget(Clear, area);
 
@@ -511,11 +555,7 @@ fn render_modal(f: &mut Frame, app: &App) {
 
             let input_lines = vec![
                 Line::from("Enter comma-separated tags (e.g. linux, iso, arch):"),
-                Line::from(vec![
-                    Span::raw("> "),
-                    Span::styled(tags, Style::default().fg(Color::Yellow)),
-                    Span::styled("█", Style::default().fg(Color::Cyan)),
-                ]),
+                render_input_line(tags, *cursor_pos, true),
             ];
             f.render_widget(Paragraph::new(input_lines), chunks[0]);
 
@@ -533,6 +573,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             seed_ratio,
             seed_time,
             active_field,
+            cursor_pos,
             ..
         } => {
             let area = centered_rect(65, 45, f.area());
@@ -573,15 +614,7 @@ fn render_modal(f: &mut Frame, app: &App) {
 
                 let p = Paragraph::new(vec![
                     Line::from(Span::styled(*label, lbl_style)),
-                    Line::from(vec![
-                        Span::raw("> "),
-                        Span::styled(*val, Style::default().fg(Color::Cyan)),
-                        if is_active {
-                            Span::styled("█", Style::default().fg(Color::Yellow))
-                        } else {
-                            Span::raw("")
-                        },
-                    ]),
+                    render_input_line(val, *cursor_pos, is_active),
                 ]);
                 f.render_widget(p, chunks[i]);
             }
@@ -602,6 +635,7 @@ fn render_modal(f: &mut Frame, app: &App) {
             default_seed_ratio,
             default_seed_time,
             active_field,
+            cursor_pos,
             ..
         } => {
             let area = centered_rect(65, 45, f.area());
@@ -642,15 +676,7 @@ fn render_modal(f: &mut Frame, app: &App) {
 
                 let p = Paragraph::new(vec![
                     Line::from(Span::styled(*label, lbl_style)),
-                    Line::from(vec![
-                        Span::raw("> "),
-                        Span::styled(*val, Style::default().fg(Color::Cyan)),
-                        if is_active {
-                            Span::styled("█", Style::default().fg(Color::Yellow))
-                        } else {
-                            Span::raw("")
-                        },
-                    ]),
+                    render_input_line(val, *cursor_pos, is_active),
                 ]);
                 f.render_widget(p, chunks[i]);
             }
@@ -800,12 +826,26 @@ fn render_modal(f: &mut Frame, app: &App) {
             ]);
             f.render_widget(intro, chunks[0]);
 
-            let items: Vec<ListItem> = torrents
+            let total_candidates = torrents.len();
+            let visible_height = chunks[1].height as usize;
+            let start_idx = if total_candidates <= visible_height {
+                0
+            } else if *selected_index >= visible_height {
+                (*selected_index + 1)
+                    .saturating_sub(visible_height)
+                    .min(total_candidates.saturating_sub(visible_height))
+            } else {
+                0
+            };
+            let end_idx = (start_idx + visible_height).min(total_candidates);
+
+            let items: Vec<ListItem> = torrents[start_idx..end_idx]
                 .iter()
                 .enumerate()
-                .map(|(i, candidate)| {
+                .map(|(rel_idx, candidate)| {
+                    let actual_idx = start_idx + rel_idx;
                     let checkbox = if candidate.selected { "[x] " } else { "[ ] " };
-                    let is_active = i == *selected_index;
+                    let is_active = actual_idx == *selected_index;
                     let style = if is_active {
                         Style::default().fg(Color::Black).bg(Color::Cyan)
                     } else if candidate.selected {

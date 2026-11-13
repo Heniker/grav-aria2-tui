@@ -11,7 +11,9 @@ use crate::state::{
     AppStateStorage, TorrentMetadata, archive_torrent_file, detect_and_move_saved_metadata,
     parse_torrent_info,
 };
-use crate::utils::{clean_path, clean_path_str, extract_hash_from_magnet, strip_quotes};
+use crate::utils::{
+    clean_path, clean_path_str, extract_hash_from_magnet, safe_payload_path, strip_quotes,
+};
 
 // ---------------------------------------------------------------------------
 // AppWorker – runs in a background tokio task
@@ -25,10 +27,14 @@ pub struct AppWorker {
     pub pending_magnet_tags: HashMap<String, Vec<String>>,
     pub action_rx: Receiver<Action>,
     pub worker_tx: Sender<WorkerMessage>,
+    pub state_dirty: bool,
 }
 
 impl AppWorker {
     pub async fn run(mut self) {
+        // Initial cleanup of any stale metadata left from prior runs
+        self.cleanup_stale_torrent_files_in_base_dir();
+
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
 
         loop {
@@ -94,25 +100,29 @@ impl AppWorker {
             }
             Action::ApplyFileSelection { info_hash, selected_indices } => {
                 self.apply_file_selection(&info_hash, &selected_indices).await;
+                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::UpdateTags { info_hash, tags } => {
                 if let Some(entry) = self.state.torrents.get_mut(&info_hash.to_lowercase()) {
                     entry.tags = tags;
-                    let _ = self.state.save(&self.base_dir);
+                    self.state_dirty = true;
                 }
                 self.sync_aria2_and_state(true).await;
             }
             Action::UpdateTorrentOptions { info_hash, max_dl, max_ul, ratio, time } => {
                 self.update_torrent_options(&info_hash, max_dl, max_ul, ratio, time).await;
+                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::UpdateGlobalOptions { max_dl, max_ul, ratio, time } => {
                 self.update_global_options(max_dl, max_ul, ratio, time).await;
+                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::DeleteTorrent { info_hash, delete_files } => {
                 self.delete_torrent(&info_hash, delete_files).await;
+                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::ImportUntrackedTorrents { torrents, start_download } => {
@@ -131,7 +141,7 @@ impl AppWorker {
                         self.start_or_resume(&key, false).await;
                     }
                 }
-                let _ = self.state.save(&self.base_dir);
+                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::Quit => {}
@@ -169,33 +179,38 @@ impl AppWorker {
             .get_global_option()
             .await
             .unwrap_or_default();
-        let global_dl_limit = global_opts
+        if let Some(dl) = global_opts
             .get("max-overall-download-limit")
             .and_then(|v| v.as_str())
-            .unwrap_or("0")
-            .to_string();
-        let global_ul_limit = global_opts
+        {
+            if self.state.global_limits.max_overall_download_limit != dl {
+                self.state.global_limits.max_overall_download_limit = dl.to_string();
+                self.state_dirty = true;
+            }
+        }
+        if let Some(ul) = global_opts
             .get("max-overall-upload-limit")
             .and_then(|v| v.as_str())
-            .unwrap_or("0")
-            .to_string();
+        {
+            if self.state.global_limits.max_overall_upload_limit != ul {
+                self.state.global_limits.max_overall_upload_limit = ul.to_string();
+                self.state_dirty = true;
+            }
+        }
 
         let mut live_by_hash: HashMap<String, DownloadStatus> = HashMap::new();
         let mut magnet_fetching: Vec<DownloadStatus> = Vec::new();
 
         // Priority order: stopped (lowest) → waiting → active (highest).
         // Evaluating active last ensures live speeds overwrite any stale stopped entries.
-        let all_downloads = stopped
-            .into_iter()
-            .chain(waiting.into_iter())
-            .chain(active.into_iter());
+        let all_downloads = stopped.into_iter().chain(waiting).chain(active);
 
         for d in all_downloads {
             let is_metadata = d.info_hash.is_none()
                 || d.files
                     .as_ref()
-                    .map_or(false, |fl| fl.iter().any(|f| f.path.starts_with("[METADATA]")))
-                || d.followed_by.as_ref().map_or(false, |f| !f.is_empty());
+                    .is_some_and(|fl| fl.iter().any(|f| f.path.starts_with("[METADATA]")))
+                || d.followed_by.as_ref().is_some_and(|f| !f.is_empty());
 
             if is_metadata {
                 magnet_fetching.push(d);
@@ -211,6 +226,7 @@ impl AppWorker {
                                     || entry.name.starts_with("[Magnet]")
                                 {
                                     entry.name = name;
+                                    self.state_dirty = true;
                                 }
                             }
                         }
@@ -229,6 +245,7 @@ impl AppWorker {
                         if let Some(ref hash) = next_stat.info_hash {
                             let h = hash.to_lowercase();
                             let _ = detect_and_move_saved_metadata(&self.base_dir, &h);
+                            self.cleanup_stale_torrent_files_in_base_dir();
 
                             // Transfer pending tags from the metadata GID or hash
                             let tags = self
@@ -264,7 +281,7 @@ impl AppWorker {
                                 }
                             }
                             entry.awaiting_file_selection = true;
-                            let _ = self.state.save(&self.base_dir);
+                            self.state_dirty = true;
 
                             // Prompt user to select files
                             if let Ok(files) = self.process_mgr.client.get_files(next_gid).await {
@@ -307,18 +324,21 @@ impl AppWorker {
         // 1. Torrents already tracked in state.json
         for (h, meta) in &mut self.state.torrents {
             if let Some(live) = live_by_hash.remove(h) {
-                let total: u64 = live.total_length.parse().unwrap_or(0);
-                let completed: u64 = live.completed_length.parse().unwrap_or(0);
-                let uploaded: u64 = live.upload_length.parse().unwrap_or(0);
-                let dl_speed: u64 = live.download_speed.parse().unwrap_or(0);
-                let ul_speed: u64 = live.upload_speed.parse().unwrap_or(0);
+                let total = live.total_bytes();
+                let completed = live.completed_bytes();
+                let uploaded = live.upload_bytes();
+                let dl_speed = live.download_speed_bps();
+                let ul_speed = live.upload_speed_bps();
+                let is_seeder = live.is_seeder();
 
-                let is_seeder = live.seeder.as_deref() == Some("true");
                 let is_complete = meta.is_complete
                     || (total > 0 && completed >= total)
                     || is_seeder
                     || live.status == "complete";
-                meta.is_complete = is_complete;
+                if !meta.is_complete && is_complete {
+                    meta.is_complete = true;
+                    self.state_dirty = true;
+                }
 
                 let status = TorrentStatus::from_aria2(
                     &live.status,
@@ -335,7 +355,10 @@ impl AppWorker {
                     .and_then(|i| i.name.as_deref())
                     .filter(|n| !n.is_empty())
                     .map(|n| {
-                        meta.name = n.to_string();
+                        if meta.name != n {
+                            meta.name = n.to_string();
+                            self.state_dirty = true;
+                        }
                         n.to_string()
                     })
                     .unwrap_or_else(|| meta.name.clone());
@@ -391,12 +414,12 @@ impl AppWorker {
 
         // 2. Active aria2 downloads not yet tracked in state.json
         for (h, live) in live_by_hash {
-            let total: u64 = live.total_length.parse().unwrap_or(0);
-            let completed: u64 = live.completed_length.parse().unwrap_or(0);
-            let uploaded: u64 = live.upload_length.parse().unwrap_or(0);
-            let dl_speed: u64 = live.download_speed.parse().unwrap_or(0);
-            let ul_speed: u64 = live.upload_speed.parse().unwrap_or(0);
-            let is_seeder = live.seeder.as_deref() == Some("true");
+            let total = live.total_bytes();
+            let completed = live.completed_bytes();
+            let uploaded = live.upload_bytes();
+            let dl_speed = live.download_speed_bps();
+            let ul_speed = live.upload_speed_bps();
+            let is_seeder = live.is_seeder();
             let is_complete =
                 (total > 0 && completed >= total) || is_seeder || live.status == "complete";
 
@@ -416,6 +439,7 @@ impl AppWorker {
             let mut new_meta = TorrentMetadata::new(h.clone(), name.clone(), tags.clone(), &global);
             new_meta.is_complete = is_complete;
             self.state.torrents.insert(h.clone(), new_meta);
+            self.state_dirty = true;
 
             let status = TorrentStatus::from_aria2(&live.status, is_complete, is_seeder, false);
 
@@ -461,6 +485,8 @@ impl AppWorker {
                 .and_then(|bt| bt.info.as_ref())
                 .and_then(|i| i.name.clone())
                 .unwrap_or_else(|| format!("Magnet ({})", &m.gid[..m.gid.len().min(8)]));
+            let dl_spd = m.download_speed_bps();
+            let ul_spd = m.upload_speed_bps();
             items.push(TorrentItem {
                 info_hash: key,
                 gid: Some(m.gid),
@@ -469,8 +495,8 @@ impl AppWorker {
                 size_bytes: 0,
                 completed_bytes: 0,
                 uploaded_bytes: 0,
-                download_speed: m.download_speed.parse().unwrap_or(0),
-                upload_speed: m.upload_speed.parse().unwrap_or(0),
+                download_speed: dl_spd,
+                upload_speed: ul_spd,
                 status: TorrentStatus::FetchingMetadata,
                 selected_files: String::new(),
                 max_download_limit: "0".to_string(),
@@ -486,22 +512,19 @@ impl AppWorker {
         }
 
         // Sort alphabetically
-        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        items.sort_by_key(|a| a.name.to_lowercase());
 
-        // Sweep the base download directory for any stale <hash>.torrent files that
-        // aria2 may have saved there (bt-save-metadata). Move them into .torrent/ or
-        // remove them if the canonical copy already exists there.
-        self.cleanup_stale_torrent_files_in_base_dir();
-
-        let _ = self.state.save(&self.base_dir);
+        if self.state_dirty {
+            let _ = self.state.save(&self.base_dir);
+            self.state_dirty = false;
+        }
 
         let _ = self
             .worker_tx
             .send(WorkerMessage::SyncUpdate {
                 items,
                 global_stat,
-                global_dl_limit,
-                global_ul_limit,
+                global_limits: self.state.global_limits.clone(),
             })
             .await;
     }
@@ -546,10 +569,10 @@ impl AppWorker {
             } else {
                 // Move it into .torrent/ as the canonical copy
                 let _ = std::fs::create_dir_all(&meta_dir);
-                if std::fs::rename(&path, &canonical).is_err() {
-                    if std::fs::copy(&path, &canonical).is_ok() {
-                        let _ = std::fs::remove_file(&path);
-                    }
+                if std::fs::rename(&path, &canonical).is_err()
+                    && std::fs::copy(&path, &canonical).is_ok()
+                {
+                    let _ = std::fs::remove_file(&path);
                 }
                 log::debug!("Moved stale torrent file {:?} -> {:?}", path, canonical);
             }
@@ -620,37 +643,20 @@ impl AppWorker {
         }
 
         // Read the archived .torrent file
-        let meta_dir = AppStateStorage::torrent_meta_dir(&self.base_dir);
-        let mut torrent_file = meta_dir.join(format!("{}.torrent", h));
-        if !torrent_file.is_file() {
-            if let Some(dest) = detect_and_move_saved_metadata(&self.base_dir, &h) {
-                torrent_file = dest;
-            } else if let Some(meta) = self.state.torrents.get(&h) {
-                if !meta.torrent_filename.is_empty() {
-                    let alt = meta_dir.join(&meta.torrent_filename);
-                    if alt.is_file() && alt != torrent_file {
-                        let _ = archive_torrent_file(&alt, &self.base_dir, &h);
-                        torrent_file = meta_dir.join(format!("{}.torrent", h));
-                    }
-                }
+        let torrent_file = match self.state.find_or_restore_torrent_file(&self.base_dir, &h) {
+            Some(f) => f,
+            None => {
+                let _ = self
+                    .worker_tx
+                    .send(WorkerMessage::ShowMessage {
+                        title: "File Not Found".to_string(),
+                        message: format!("Metadata file for torrent {} does not exist in .torrent/.", h),
+                        is_error: true,
+                    })
+                    .await;
+                return;
             }
-        } else {
-            let duplicate_in_base = self.base_dir.join(format!("{}.torrent", h));
-            if duplicate_in_base.is_file() {
-                let _ = std::fs::remove_file(&duplicate_in_base);
-            }
-        }
-        if !torrent_file.is_file() {
-            let _ = self
-                .worker_tx
-                .send(WorkerMessage::ShowMessage {
-                    title: "File Not Found".to_string(),
-                    message: format!("Metadata file {:?} does not exist.", torrent_file),
-                    is_error: true,
-                })
-                .await;
-            return;
-        }
+        };
 
         let bytes = match std::fs::read(&torrent_file) {
             Ok(b) => b,
@@ -1113,10 +1119,13 @@ impl AppWorker {
                 }
             }
             for name in candidate_names {
-                remove_path_with_retry(&self.base_dir.join(&name)).await;
-                let aria2_control = self.base_dir.join(format!("{}.aria2", name));
-                if aria2_control.is_file() {
-                    let _ = std::fs::remove_file(&aria2_control);
+                if let Some(target) = safe_payload_path(&self.base_dir, &name) {
+                    remove_path_with_retry(&target).await;
+                }
+                if let Some(aria2_control) = safe_payload_path(&self.base_dir, &format!("{}.aria2", name)) {
+                    if aria2_control.is_file() {
+                        let _ = std::fs::remove_file(&aria2_control);
+                    }
                 }
             }
         }
@@ -1137,6 +1146,7 @@ impl AppWorker {
         }
         self.state.torrents.remove(&h);
         let _ = self.state.save(&self.base_dir);
+        self.state_dirty = false;
     }
 }
 
