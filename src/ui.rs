@@ -774,7 +774,7 @@ fn render_modal(f: &mut Frame, app: &App) {
 
             let block = Block::default()
                 .borders(Borders::ALL)
-                .title(" New Torrents Detected in .torrent/ ")
+                .title(" New BitTorrent Files Detected ")
                 .border_style(Style::default().fg(Color::Cyan));
             let inner = block.inner(area);
             f.render_widget(block, area);

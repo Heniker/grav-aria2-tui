@@ -120,6 +120,10 @@ impl AppWorker {
                 let global = self.state.global_limits.clone();
                 for candidate in torrents {
                     let key = candidate.info_hash.to_lowercase();
+                    if let Err(e) = archive_torrent_file(&candidate.file_path, &self.base_dir, &key) {
+                        log::error!("Failed to archive torrent file {:?}: {}", candidate.file_path, e);
+                    }
+
                     self.state.torrents.entry(key.clone()).or_insert_with(|| {
                         TorrentMetadata::new(key.clone(), candidate.name.clone(), Vec::new(), &global)
                     });
@@ -288,6 +292,9 @@ impl AppWorker {
                                 .client
                                 .remove_download_result(&m.gid)
                                 .await;
+
+                            // Ensure any aria2-saved <hash>.torrent is moved into our .torrent/ folder
+                            let _ = detect_and_move_saved_metadata(&self.base_dir, &h);
                         }
                     }
                 }
@@ -481,6 +488,11 @@ impl AppWorker {
         // Sort alphabetically
         items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
+        // Sweep the base download directory for any stale <hash>.torrent files that
+        // aria2 may have saved there (bt-save-metadata). Move them into .torrent/ or
+        // remove them if the canonical copy already exists there.
+        self.cleanup_stale_torrent_files_in_base_dir();
+
         let _ = self.state.save(&self.base_dir);
 
         let _ = self
@@ -497,6 +509,52 @@ impl AppWorker {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /// Scans the base download directory for stale `<hash>.torrent` files that
+    /// aria2 drops there (via `bt-save-metadata`) and either moves them into the
+    /// canonical `.torrent/` metadata folder or removes them when the canonical
+    /// copy already exists. This prevents the duplicate file accumulation bug.
+    fn cleanup_stale_torrent_files_in_base_dir(&self) {
+        let meta_dir = AppStateStorage::torrent_meta_dir(&self.base_dir);
+        let entries = match std::fs::read_dir(&self.base_dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+            if ext.as_deref() != Some("torrent") {
+                continue;
+            }
+            // Check if the filename stem is a 40-hex-char info-hash
+            let stem = match path.file_stem() {
+                Some(s) => s.to_string_lossy().to_lowercase(),
+                None => continue,
+            };
+            if stem.len() != 40 || !stem.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            // This is a <hash>.torrent sitting in the base download directory.
+            let canonical = meta_dir.join(format!("{}.torrent", stem));
+            if canonical.is_file() {
+                // Canonical copy already exists in .torrent/ — remove the stale duplicate
+                let _ = std::fs::remove_file(&path);
+                log::debug!("Removed stale duplicate torrent file: {:?}", path);
+            } else {
+                // Move it into .torrent/ as the canonical copy
+                let _ = std::fs::create_dir_all(&meta_dir);
+                if std::fs::rename(&path, &canonical).is_err() {
+                    if std::fs::copy(&path, &canonical).is_ok() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                log::debug!("Moved stale torrent file {:?} -> {:?}", path, canonical);
+            }
+        }
+    }
 
     /// Returns the first `DownloadStatus` found in active or waiting downloads for the given info-hash.
     async fn find_live_download(&self, info_hash: &str) -> Option<DownloadStatus> {
@@ -563,7 +621,25 @@ impl AppWorker {
 
         // Read the archived .torrent file
         let meta_dir = AppStateStorage::torrent_meta_dir(&self.base_dir);
-        let torrent_file = meta_dir.join(format!("{}.torrent", h));
+        let mut torrent_file = meta_dir.join(format!("{}.torrent", h));
+        if !torrent_file.is_file() {
+            if let Some(dest) = detect_and_move_saved_metadata(&self.base_dir, &h) {
+                torrent_file = dest;
+            } else if let Some(meta) = self.state.torrents.get(&h) {
+                if !meta.torrent_filename.is_empty() {
+                    let alt = meta_dir.join(&meta.torrent_filename);
+                    if alt.is_file() && alt != torrent_file {
+                        let _ = archive_torrent_file(&alt, &self.base_dir, &h);
+                        torrent_file = meta_dir.join(format!("{}.torrent", h));
+                    }
+                }
+            }
+        } else {
+            let duplicate_in_base = self.base_dir.join(format!("{}.torrent", h));
+            if duplicate_in_base.is_file() {
+                let _ = std::fs::remove_file(&duplicate_in_base);
+            }
+        }
         if !torrent_file.is_file() {
             let _ = self
                 .worker_tx
@@ -663,9 +739,15 @@ impl AppWorker {
 
     async fn add_torrent_path(&mut self, file_path_str: &str, tags: Vec<String>) {
         let clean_input = clean_path_str(&strip_quotes(file_path_str));
-        let path = std::path::PathBuf::from(&clean_input);
+        let p = std::path::PathBuf::from(&clean_input);
 
-        if !path.is_file() {
+        let path = if p.is_file() {
+            p
+        } else if self.base_dir.join(&clean_input).is_file() {
+            self.base_dir.join(&clean_input)
+        } else if AppStateStorage::torrent_meta_dir(&self.base_dir).join(&clean_input).is_file() {
+            AppStateStorage::torrent_meta_dir(&self.base_dir).join(&clean_input)
+        } else {
             let _ = self
                 .worker_tx
                 .send(WorkerMessage::ShowMessage {
@@ -675,7 +757,7 @@ impl AppWorker {
                 })
                 .await;
             return;
-        }
+        };
 
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -1044,6 +1126,14 @@ impl AppWorker {
         let torrent_file = meta_dir.join(format!("{}.torrent", h));
         if torrent_file.is_file() {
             let _ = std::fs::remove_file(&torrent_file);
+        }
+        let duplicate_in_base = self.base_dir.join(format!("{}.torrent", h));
+        if duplicate_in_base.is_file() {
+            let _ = std::fs::remove_file(&duplicate_in_base);
+        }
+        let aria2_control_hash = self.base_dir.join(format!("{}.aria2", h));
+        if aria2_control_hash.is_file() {
+            let _ = std::fs::remove_file(&aria2_control_hash);
         }
         self.state.torrents.remove(&h);
         let _ = self.state.save(&self.base_dir);

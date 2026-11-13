@@ -234,15 +234,35 @@ impl Aria2RpcClient {
     }
 
     pub async fn tell_active(&self) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellActive", vec![]).await
+        // Explicitly request the keys we need so aria2 always returns upload/download speed
+        // (omitting the keys parameter relies on aria2 defaults which can vary).
+        let keys = json!([
+            "gid", "status", "totalLength", "completedLength", "uploadLength",
+            "downloadSpeed", "uploadSpeed", "infoHash", "numSeeders", "seeder",
+            "connections", "errorCode", "errorMessage", "followedBy", "following",
+            "bittorrent", "files", "dir"
+        ]);
+        self.call_rpc("aria2.tellActive", vec![keys]).await
     }
 
     pub async fn tell_waiting(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellWaiting", vec![json!(offset), json!(num)]).await
+        let keys = json!([
+            "gid", "status", "totalLength", "completedLength", "uploadLength",
+            "downloadSpeed", "uploadSpeed", "infoHash", "numSeeders", "seeder",
+            "connections", "errorCode", "errorMessage", "followedBy", "following",
+            "bittorrent", "files", "dir"
+        ]);
+        self.call_rpc("aria2.tellWaiting", vec![json!(offset), json!(num), keys]).await
     }
 
     pub async fn tell_stopped(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellStopped", vec![json!(offset), json!(num)]).await
+        let keys = json!([
+            "gid", "status", "totalLength", "completedLength", "uploadLength",
+            "downloadSpeed", "uploadSpeed", "infoHash", "numSeeders", "seeder",
+            "connections", "errorCode", "errorMessage", "followedBy", "following",
+            "bittorrent", "files", "dir"
+        ]);
+        self.call_rpc("aria2.tellStopped", vec![json!(offset), json!(num), keys]).await
     }
 
     pub async fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
