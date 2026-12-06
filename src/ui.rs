@@ -32,7 +32,16 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     // Top row: App title + directory + RPC badge | Speeds and limits
-    let rpc_badge = Span::styled(" [aria2c: active] ", Style::default().fg(Color::Green));
+    let rpc_badge = if app.is_working() {
+        Span::styled(
+            format!(" [aria2c: updating {}] ", app.spinner_frame()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" [aria2c: active] ", Style::default().fg(Color::Green))
+    };
 
     let dl_spd = app.global_stat.download_speed.parse::<u64>().unwrap_or(0);
     let ul_spd = app.global_stat.upload_speed.parse::<u64>().unwrap_or(0);
@@ -161,35 +170,66 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
                 let actual_idx = start_idx + rel_idx;
                 let is_selected = actual_idx == app.selected_index;
 
-                let (status_text, status_style) = match item.status {
-                    TorrentStatus::Downloading => (
-                        "Downloading",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    TorrentStatus::Seeding => (
-                        "Seeding",
-                        Style::default()
-                            .fg(Color::LightBlue)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    TorrentStatus::Paused => ("Paused", Style::default().fg(Color::Yellow)),
-                    TorrentStatus::FetchingMetadata => (
-                        "Fetching Metadata...",
-                        Style::default().fg(Color::Magenta),
-                    ),
-                    TorrentStatus::SelectFiles => (
-                        "Select Files (f)",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    TorrentStatus::StoppedSaved => {
-                        ("Stopped (Saved)", Style::default().fg(Color::DarkGray))
+                let (status_text, status_style) = if let Some(pending) = app.pending_action_for(&item.info_hash) {
+                    match pending {
+                        crate::app::PendingAction::Pausing => (
+                            format!("Pausing... {}", app.spinner_frame()),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        crate::app::PendingAction::Starting => (
+                            format!("Starting... {}", app.spinner_frame()),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        crate::app::PendingAction::Checking => (
+                            format!("Checking... {}", app.spinner_frame()),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        crate::app::PendingAction::Deleting => (
+                            format!("Deleting... {}", app.spinner_frame()),
+                            Style::default()
+                                .fg(Color::Red)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     }
-                    TorrentStatus::Error => {
-                        ("Error", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                } else {
+                    match item.status {
+                        TorrentStatus::Downloading => (
+                            "Downloading".to_string(),
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        TorrentStatus::Seeding => (
+                            "Seeding".to_string(),
+                            Style::default()
+                                .fg(Color::LightBlue)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        TorrentStatus::Paused => ("Paused".to_string(), Style::default().fg(Color::Yellow)),
+                        TorrentStatus::FetchingMetadata => (
+                            format!("Fetching Meta {}", app.spinner_frame()),
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        TorrentStatus::SelectFiles => (
+                            "Select Files (f)".to_string(),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        TorrentStatus::StoppedSaved => {
+                            ("Stopped (Saved)".to_string(), Style::default().fg(Color::DarkGray))
+                        }
+                        TorrentStatus::Error => {
+                            ("Error".to_string(), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                        }
                     }
                 };
 
@@ -254,7 +294,18 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(9),      // ETA
     ];
 
-    let title = if total_count > 0 {
+    let title = if app.is_working() {
+        if total_count > 0 {
+            format!(
+                " BitTorrent Tasks [{}/{}] [Updating {}] ",
+                app.selected_index + 1,
+                total_count,
+                app.spinner_frame()
+            )
+        } else {
+            format!(" BitTorrent Tasks [Updating {}] ", app.spinner_frame())
+        }
+    } else if total_count > 0 {
         format!(" BitTorrent Tasks [{}/{}] ", app.selected_index + 1, total_count)
     } else {
         " BitTorrent Tasks ".to_string()
@@ -293,7 +344,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             format!("Indices [{}]", item.selected_files)
         };
 
-        lines.push(Line::from(vec![
+        let mut line1_spans = vec![
             Span::styled("Hash: ", Style::default().fg(Color::DarkGray)),
             hash_span,
             Span::raw(" | "),
@@ -305,7 +356,17 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" | "),
             Span::styled("Seed: ", Style::default().fg(Color::DarkGray)),
             Span::raw(format!("{}x / {}m", item.seed_ratio, item.seed_time)),
-        ]));
+        ];
+
+        if let Some(pending) = app.pending_action_for(&item.info_hash) {
+            line1_spans.push(Span::raw(" | "));
+            line1_spans.push(Span::styled(
+                format!("[{} {}]", pending.label(), app.spinner_frame()),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        lines.push(Line::from(line1_spans));
 
         if let Some(ref err) = item.error_message {
             lines.push(Line::from(vec![
@@ -355,6 +416,8 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         Span::raw("Del "),
         Span::styled("[D]:", Style::default().fg(Color::LightRed)),
         Span::raw("Del+Data "),
+        Span::styled("[r]:", Style::default().fg(Color::Yellow)),
+        Span::raw("Refresh "),
         Span::styled("[q]:", Style::default().fg(Color::Yellow)),
         Span::raw("Quit"),
     ]));

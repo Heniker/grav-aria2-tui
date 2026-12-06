@@ -106,6 +106,10 @@ When modifying or extending this codebase, the following invariants **must** be 
 ### 6. Bencode Security
 - The `BencodeParser` in [`src/state.rs`](file:///k:/_my/code/grav-aria2-tui/src/state.rs) enforces a recursion depth limit (`MAX_BENCODE_DEPTH = 64`) to prevent stack overflow when parsing adversarial or corrupted `.torrent` files.
 
+### 7. Single Instance Directory Lock
+- Only one instance of `grav-aria2-tui` may run per download directory. An `instance_lock` (storing app PID, aria2c PID, and creation timestamp) is validated and persisted in `<base_dir>/.torrent/state.json` when `ProcessManager::init` is called and at startup.
+- If a lock is held by a living process, starting another instance in that directory immediately aborts with an error. If a lock is stale (the process is no longer alive), the stale lock is reclaimed and any orphaned child `aria2c` process is terminated. The lock is cleanly released on exit or panic.
+
 ---
 
 ## 4. Key Workflows

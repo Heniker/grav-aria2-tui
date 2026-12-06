@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::rpc::GlobalStat;
@@ -228,6 +229,37 @@ pub enum Action {
 }
 
 // ---------------------------------------------------------------------------
+// PendingAction & Progress Indicator
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAction {
+    Pausing,
+    Starting,
+    Checking,
+    Deleting,
+}
+
+impl PendingAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PendingAction::Pausing => "Pausing...",
+            PendingAction::Starting => "Starting...",
+            PendingAction::Checking => "Checking...",
+            PendingAction::Deleting => "Deleting...",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTorrentState {
+    pub action: PendingAction,
+    pub created_at: Instant,
+}
+
+pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// ---------------------------------------------------------------------------
 // WorkerMessage (Worker → UI)
 // ---------------------------------------------------------------------------
 
@@ -253,6 +285,7 @@ pub enum WorkerMessage {
         message: String,
         is_error: bool,
     },
+    Syncing(bool),
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +305,9 @@ pub struct App {
     pub should_quit: bool,
     pub action_tx: Sender<Action>,
     pub worker_rx: Receiver<WorkerMessage>,
+    pub pending_actions: HashMap<String, PendingTorrentState>,
+    pub is_syncing: bool,
+    pub start_time: Instant,
 }
 
 impl App {
@@ -292,6 +328,9 @@ impl App {
             should_quit: false,
             action_tx,
             worker_rx,
+            pending_actions: HashMap::new(),
+            is_syncing: false,
+            start_time: Instant::now(),
         }
     }
 
@@ -378,6 +417,90 @@ impl App {
         }
     }
 
+    /// Returns the current spinner frame character based on app start time.
+    pub fn spinner_frame(&self) -> &'static str {
+        let elapsed_ms = self.start_time.elapsed().as_millis();
+        let idx = ((elapsed_ms / 80) % SPINNER_FRAMES.len() as u128) as usize;
+        SPINNER_FRAMES[idx]
+    }
+
+    /// Returns true if aria2 is currently executing an operation or waiting for sync.
+    pub fn is_working(&self) -> bool {
+        self.is_syncing || !self.pending_actions.is_empty()
+    }
+
+    /// Sets a pending action for a torrent info-hash.
+    pub fn set_pending_action(&mut self, info_hash: &str, action: PendingAction) {
+        self.pending_actions.insert(
+            info_hash.to_lowercase(),
+            PendingTorrentState {
+                action,
+                created_at: Instant::now(),
+            },
+        );
+        self.is_syncing = true;
+    }
+
+    /// Returns the pending action for a given torrent info-hash if active and not timed out.
+    pub fn pending_action_for(&self, info_hash: &str) -> Option<PendingAction> {
+        let state = self.pending_actions.get(&info_hash.to_lowercase())?;
+        if state.created_at.elapsed() < Duration::from_secs(8) {
+            Some(state.action)
+        } else {
+            None
+        }
+    }
+
+    /// Cleans up timed out pending actions (> 8 seconds).
+    pub fn clean_expired_pending_actions(&mut self) {
+        let timeout = Duration::from_secs(8);
+        self.pending_actions
+            .retain(|_, state| state.created_at.elapsed() < timeout);
+        if self.pending_actions.is_empty() && self.is_syncing {
+            // Let is_syncing stay as whatever worker last indicated
+        }
+    }
+
+    /// Reconciles pending actions against newly received items from aria2.
+    pub fn reconcile_pending_actions(&mut self) {
+        let timeout = Duration::from_secs(8);
+        self.pending_actions.retain(|hash, state| {
+            if state.created_at.elapsed() >= timeout {
+                return false;
+            }
+            let item = self.items.iter().find(|it| it.info_hash.eq_ignore_ascii_case(hash));
+            match state.action {
+                PendingAction::Pausing => {
+                    // Still pausing if item exists and is not paused/stopped
+                    if let Some(it) = item {
+                        it.status != TorrentStatus::Paused && it.status != TorrentStatus::StoppedSaved
+                    } else {
+                        false
+                    }
+                }
+                PendingAction::Starting => {
+                    // Still starting if item exists and is not active/downloading/seeding
+                    if let Some(it) = item {
+                        it.status != TorrentStatus::Downloading && it.status != TorrentStatus::Seeding
+                    } else {
+                        false
+                    }
+                }
+                PendingAction::Checking => {
+                    // Verify recheck: clear after 2 seconds or once item appears
+                    state.created_at.elapsed() < Duration::from_secs(2)
+                }
+                PendingAction::Deleting => {
+                    // Still deleting if item is still present in items
+                    item.is_some()
+                }
+            }
+        });
+        if self.pending_actions.is_empty() {
+            self.is_syncing = false;
+        }
+    }
+
     /// Applies a single message received from the worker to the UI state.
     pub fn apply_worker_message(&mut self, msg: WorkerMessage) {
         match msg {
@@ -390,6 +513,7 @@ impl App {
                 self.global_stat = global_stat;
                 self.global_limits = global_limits;
                 self.rebuild_tag_cache();
+                self.reconcile_pending_actions();
 
                 // Clamp selection if the filtered list shrank
                 let filtered_count = self.filtered_items().len();
@@ -397,11 +521,15 @@ impl App {
                     self.selected_index = filtered_count - 1;
                 }
             }
+            WorkerMessage::Syncing(is_syncing) => {
+                self.is_syncing = is_syncing;
+            }
             WorkerMessage::FilesLoaded {
                 info_hash,
                 gid,
                 files,
             } => {
+                self.is_syncing = false;
                 self.modal = Modal::FileSelection {
                     info_hash,
                     gid,
@@ -414,6 +542,7 @@ impl App {
                 gid,
                 files,
             } => {
+                self.is_syncing = false;
                 // Only auto-open if no other modal is currently shown
                 if matches!(self.modal, Modal::None) {
                     self.modal = Modal::FileSelection {
@@ -429,6 +558,8 @@ impl App {
                 message,
                 is_error,
             } => {
+                self.is_syncing = false;
+                self.pending_actions.clear();
                 self.modal = Modal::Message {
                     title,
                     message,
@@ -443,6 +574,7 @@ impl App {
         while let Ok(msg) = self.worker_rx.try_recv() {
             self.apply_worker_message(msg);
         }
+        self.clean_expired_pending_actions();
     }
 }
 
@@ -610,5 +742,139 @@ mod tests {
         assert_eq!(app.global_limits.max_overall_upload_limit, "2M");
         assert_eq!(app.global_limits.default_seed_ratio, "2.5");
         assert_eq!(app.global_limits.default_seed_time, "120");
+    }
+
+    #[test]
+    fn test_pending_action_pausing_lifecycle() {
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(10);
+        let (_worker_tx, worker_rx) = tokio::sync::mpsc::channel(10);
+        let mut app = App::new(PathBuf::from("."), action_tx, worker_rx);
+
+        let dl_item = TorrentItem {
+            info_hash: "hash_pause".to_string(),
+            gid: Some("1".to_string()),
+            name: "Test DL".to_string(),
+            tags: Vec::new(),
+            size_bytes: 1000,
+            completed_bytes: 500,
+            uploaded_bytes: 0,
+            download_speed: 100,
+            upload_speed: 0,
+            status: TorrentStatus::Downloading,
+            selected_files: String::new(),
+            max_download_limit: "0".to_string(),
+            max_upload_limit: "0".to_string(),
+            seed_ratio: "1.0".to_string(),
+            seed_time: "0".to_string(),
+            is_complete: false,
+            awaiting_file_selection: false,
+            error_message: None,
+            num_seeders: None,
+            connections: None,
+        };
+
+        app.items = vec![dl_item.clone()];
+        assert!(!app.is_working());
+
+        // User triggers pause
+        app.set_pending_action("hash_pause", PendingAction::Pausing);
+        assert!(app.is_working());
+        assert_eq!(
+            app.pending_action_for("hash_pause"),
+            Some(PendingAction::Pausing)
+        );
+
+        // Periodic sync arrives while aria2 is still in the middle of pausing (status still Downloading)
+        app.apply_worker_message(WorkerMessage::SyncUpdate {
+            items: vec![dl_item.clone()],
+            global_stat: GlobalStat::default(),
+            global_limits: crate::state::GlobalLimitsConfig::default(),
+        });
+        // Must remain pending!
+        assert!(app.is_working());
+        assert_eq!(
+            app.pending_action_for("hash_pause"),
+            Some(PendingAction::Pausing)
+        );
+
+        // aria2 confirms pause (status now Paused)
+        let mut paused_item = dl_item.clone();
+        paused_item.status = TorrentStatus::Paused;
+        app.apply_worker_message(WorkerMessage::SyncUpdate {
+            items: vec![paused_item],
+            global_stat: GlobalStat::default(),
+            global_limits: crate::state::GlobalLimitsConfig::default(),
+        });
+        // Now pending action is resolved and cleared!
+        assert_eq!(app.pending_action_for("hash_pause"), None);
+        assert!(!app.is_working());
+    }
+
+    #[test]
+    fn test_pending_action_starting_lifecycle() {
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(10);
+        let (_worker_tx, worker_rx) = tokio::sync::mpsc::channel(10);
+        let mut app = App::new(PathBuf::from("."), action_tx, worker_rx);
+
+        let paused_item = TorrentItem {
+            info_hash: "hash_start".to_string(),
+            gid: Some("2".to_string()),
+            name: "Test Paused".to_string(),
+            tags: Vec::new(),
+            size_bytes: 1000,
+            completed_bytes: 500,
+            uploaded_bytes: 0,
+            download_speed: 0,
+            upload_speed: 0,
+            status: TorrentStatus::Paused,
+            selected_files: String::new(),
+            max_download_limit: "0".to_string(),
+            max_upload_limit: "0".to_string(),
+            seed_ratio: "1.0".to_string(),
+            seed_time: "0".to_string(),
+            is_complete: false,
+            awaiting_file_selection: false,
+            error_message: None,
+            num_seeders: None,
+            connections: None,
+        };
+
+        app.items = vec![paused_item.clone()];
+
+        // User triggers start
+        app.set_pending_action("hash_start", PendingAction::Starting);
+        assert!(app.is_working());
+        assert_eq!(
+            app.pending_action_for("hash_start"),
+            Some(PendingAction::Starting)
+        );
+
+        // aria2 starts download
+        let mut active_item = paused_item.clone();
+        active_item.status = TorrentStatus::Downloading;
+        app.apply_worker_message(WorkerMessage::SyncUpdate {
+            items: vec![active_item],
+            global_stat: GlobalStat::default(),
+            global_limits: crate::state::GlobalLimitsConfig::default(),
+        });
+
+        assert_eq!(app.pending_action_for("hash_start"), None);
+        assert!(!app.is_working());
+    }
+
+    #[test]
+    fn test_spinner_frames_and_working_state() {
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(10);
+        let (_worker_tx, worker_rx) = tokio::sync::mpsc::channel(10);
+        let mut app = App::new(PathBuf::from("."), action_tx, worker_rx);
+
+        let frame = app.spinner_frame();
+        assert!(SPINNER_FRAMES.contains(&frame));
+
+        assert!(!app.is_working());
+        app.apply_worker_message(WorkerMessage::Syncing(true));
+        assert!(app.is_working());
+        app.apply_worker_message(WorkerMessage::Syncing(false));
+        assert!(!app.is_working());
     }
 }

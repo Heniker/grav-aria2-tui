@@ -45,7 +45,7 @@ impl AppWorker {
                 action = self.action_rx.recv() => {
                     match action {
                         Some(Action::Quit) | None => {
-                            let _ = self.state.save(&self.base_dir);
+                            let _ = self.state.release_instance_lock(&self.base_dir);
                             self.process_mgr.shutdown().await;
                             break;
                         }
@@ -63,6 +63,7 @@ impl AppWorker {
     // -----------------------------------------------------------------------
 
     async fn handle_action(&mut self, action: Action) {
+        let _ = self.worker_tx.send(WorkerMessage::Syncing(true)).await;
         match action {
             Action::Refresh => {
                 self.sync_aria2_and_state(true).await;

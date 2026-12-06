@@ -1,14 +1,17 @@
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
 use crate::rpc::Aria2RpcClient;
+use crate::state::{AppStateStorage, InstanceLock};
 use crate::utils::clean_path;
 
 pub struct ProcessManager {
     pub client: Aria2RpcClient,
+    pub download_dir: PathBuf,
+    pub instance_lock: Option<InstanceLock>,
     child: Option<Child>,
 }
 
@@ -19,8 +22,12 @@ impl ProcessManager {
         rpc_secret: Option<String>,
         download_dir: &Path,
     ) -> Result<Self> {
-        let client = Aria2RpcClient::new(rpc_url.to_string(), rpc_secret.clone());
         let clean_dir = clean_path(download_dir);
+
+        // Enforce instance lock in the target download directory
+        AppStateStorage::check_lock(&clean_dir)?;
+
+        let client = Aria2RpcClient::new(rpc_url.to_string(), rpc_secret.clone());
         let dir_str = clean_dir.to_string_lossy().to_string();
 
         // 1. Determine listen port from rpc_url (default 6800)
@@ -48,8 +55,21 @@ impl ProcessManager {
             .spawn()
             .with_context(|| format!("Failed to spawn aria2c binary '{}'. Ensure aria2c is installed and on PATH or passed via --aria2-bin.", aria2_bin))?;
 
+        let aria2_pid = child.id();
+
+        // Record lock in state.json on disk
+        let instance_lock = match AppStateStorage::record_lock_on_disk(&clean_dir, aria2_pid) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                log::warn!("Failed to record instance lock on disk: {:?}", e);
+                None
+            }
+        };
+
         let mut mgr = Self {
             client,
+            download_dir: clean_dir,
+            instance_lock,
             child: Some(child),
         };
 
@@ -92,6 +112,11 @@ impl ProcessManager {
         Ok(mgr)
     }
 
+    #[allow(dead_code)]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
+    }
+
     pub async fn shutdown(&mut self) {
         // Attempt graceful RPC shutdown; only kill the child if it doesn't respond
         let graceful = tokio::time::timeout(Duration::from_millis(800), self.client.shutdown())
@@ -104,6 +129,8 @@ impl ProcessManager {
             }
             let _ = child.wait().await;
         }
+
+        AppStateStorage::release_lock_on_disk(&self.download_dir);
     }
 }
 
@@ -112,6 +139,7 @@ impl Drop for ProcessManager {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
+        AppStateStorage::release_lock_on_disk(&self.download_dir);
     }
 }
 
@@ -163,6 +191,31 @@ mod tests {
             }
 
             mgr.shutdown().await;
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_process_manager_directory_lock() {
+        let temp_dir = std::env::temp_dir().join(format!("aria2_lock_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let url1 = "http://127.0.0.1:6892/jsonrpc";
+        let res = ProcessManager::init("aria2c", url1, None, &temp_dir).await;
+        if let Ok(mut mgr) = res {
+            // Verify lock was recorded in state.json
+            let state = AppStateStorage::load(&temp_dir).unwrap();
+            assert!(state.instance_lock.is_some());
+            let lock = state.instance_lock.as_ref().unwrap();
+            assert_eq!(lock.pid, std::process::id());
+
+            // Release lock via shutdown
+            mgr.shutdown().await;
+
+            // Verify lock was cleared from state.json
+            let after_state = AppStateStorage::load(&temp_dir).unwrap();
+            assert!(after_state.instance_lock.is_none());
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);

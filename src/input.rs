@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::app::{Action, App, Modal};
+use crate::app::{Action, App, Modal, PendingAction, TorrentStatus};
 use crate::utils::{clean_path_str, parse_tag_string, strip_quotes};
 
 fn insert_char_at(s: &mut String, pos: &mut usize, c: char) {
@@ -116,11 +116,26 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 app.prev_tag_filter();
             }
             KeyCode::Char('s') | KeyCode::Char(' ') => {
-                if let Some(item) = app.selected_torrent() {
-                    let _ = app
-                        .action_tx
-                        .send(Action::ToggleStartPause(item.info_hash.clone()))
-                        .await;
+                let maybe_target = app.selected_torrent().map(|item| {
+                    let target_action = match item.status {
+                        TorrentStatus::Downloading
+                        | TorrentStatus::Seeding
+                        | TorrentStatus::FetchingMetadata => PendingAction::Pausing,
+                        TorrentStatus::Paused
+                        | TorrentStatus::StoppedSaved
+                        | TorrentStatus::SelectFiles
+                        | TorrentStatus::Error => PendingAction::Starting,
+                    };
+                    (item.info_hash.clone(), target_action)
+                });
+                if let Some((hash, target_action)) = maybe_target {
+                    if app.pending_action_for(&hash).is_none() {
+                        app.set_pending_action(&hash, target_action);
+                        let _ = app
+                            .action_tx
+                            .send(Action::ToggleStartPause(hash))
+                            .await;
+                    }
                 }
             }
             KeyCode::Char('S') => {
@@ -130,6 +145,10 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                     .into_iter()
                     .map(|it| it.info_hash.clone())
                     .collect();
+                for h in &hashes {
+                    app.set_pending_action(h, PendingAction::Starting);
+                }
+                app.is_syncing = true;
                 let _ = app.action_tx.send(Action::BatchStart(hashes)).await;
             }
             KeyCode::Char('P') => {
@@ -139,6 +158,10 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                     .into_iter()
                     .map(|it| it.info_hash.clone())
                     .collect();
+                for h in &hashes {
+                    app.set_pending_action(h, PendingAction::Pausing);
+                }
+                app.is_syncing = true;
                 let _ = app.action_tx.send(Action::BatchPause(hashes)).await;
             }
             KeyCode::Char('a') => {
@@ -150,10 +173,12 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 };
             }
             KeyCode::Char('f') => {
-                if let Some(item) = app.selected_torrent() {
+                let maybe_hash = app.selected_torrent().map(|it| it.info_hash.clone());
+                if let Some(hash) = maybe_hash {
+                    app.is_syncing = true;
                     let _ = app
                         .action_tx
-                        .send(Action::FetchFilesForSelection(item.info_hash.clone()))
+                        .send(Action::FetchFilesForSelection(hash))
                         .await;
                 }
             }
@@ -194,12 +219,18 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 };
             }
             KeyCode::Char('v') => {
-                if let Some(item) = app.selected_torrent() {
+                let maybe_hash = app.selected_torrent().map(|it| it.info_hash.clone());
+                if let Some(hash) = maybe_hash {
+                    app.set_pending_action(&hash, PendingAction::Checking);
                     let _ = app
                         .action_tx
-                        .send(Action::VerifyRecheck(item.info_hash.clone()))
+                        .send(Action::VerifyRecheck(hash))
                         .await;
                 }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                app.is_syncing = true;
+                let _ = app.action_tx.send(Action::Refresh).await;
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(item) = app.selected_torrent() {
@@ -280,6 +311,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 };
                 let tag_list = parse_tag_string(tags);
 
+                app.is_syncing = true;
                 if clean.starts_with("magnet:") {
                     let _ = app
                         .action_tx
@@ -367,6 +399,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                     .map(|f| f.index.clone())
                     .collect::<Vec<_>>()
                     .join(",");
+                app.is_syncing = true;
                 let _ = app
                     .action_tx
                     .send(Action::ApplyFileSelection {
@@ -400,6 +433,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             }
             KeyCode::Enter => {
                 let tag_list = parse_tag_string(tags);
+                app.is_syncing = true;
                 let _ = app
                     .action_tx
                     .send(Action::UpdateTags {
@@ -478,6 +512,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                     *cursor_pos = field_len;
                 }
                 KeyCode::Enter => {
+                    app.is_syncing = true;
                     let _ = app
                         .action_tx
                         .send(Action::UpdateTorrentOptions {
@@ -571,6 +606,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                     *cursor_pos = field_len;
                 }
                 KeyCode::Enter => {
+                    app.is_syncing = true;
                     let _ = app
                         .action_tx
                         .send(Action::UpdateGlobalOptions {
@@ -628,14 +664,17 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
                 *delete_files_from_disk = !*delete_files_from_disk;
             }
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let hash = info_hash.clone();
+                let del_files = *delete_files_from_disk;
+                app.modal = Modal::None;
+                app.set_pending_action(&hash, PendingAction::Deleting);
                 let _ = app
                     .action_tx
                     .send(Action::DeleteTorrent {
-                        info_hash: info_hash.clone(),
-                        delete_files: *delete_files_from_disk,
+                        info_hash: hash,
+                        delete_files: del_files,
                     })
                     .await;
-                app.modal = Modal::None;
             }
             _ => {}
         },
@@ -677,6 +716,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             }
             KeyCode::Enter | KeyCode::Char('y') => {
                 let selected: Vec<_> = torrents.iter().filter(|t| t.selected).cloned().collect();
+                app.is_syncing = true;
                 let _ = app
                     .action_tx
                     .send(Action::ImportUntrackedTorrents {
@@ -688,6 +728,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, _modifiers: KeyModif
             }
             KeyCode::Char('s') => {
                 let selected: Vec<_> = torrents.iter().filter(|t| t.selected).cloned().collect();
+                app.is_syncing = true;
                 let _ = app
                     .action_tx
                     .send(Action::ImportUntrackedTorrents {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::utils::{clean_path, safe_payload_path};
+use crate::utils::{clean_path, is_process_alive, safe_payload_path, terminate_process};
 
 fn default_zero() -> String {
     "0".to_string()
@@ -87,8 +87,18 @@ impl TorrentMetadata {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstanceLock {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aria2_pid: Option<u32>,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppStateStorage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_lock: Option<InstanceLock>,
     #[serde(default)]
     pub global_limits: GlobalLimitsConfig,
     #[serde(default)]
@@ -194,6 +204,111 @@ impl AppStateStorage {
             log::debug!("Used fallback save for state.json: {:?}", e);
         }
 
+        Ok(())
+    }
+
+    /// Checks if an active instance of the application is currently running in `base_dir`.
+    /// Returns Ok(()) if no active lock exists or if a stale lock was detected and cleaned up.
+    /// Returns Err if another living process currently holds the lock.
+    pub fn check_lock(base_dir: &Path) -> Result<()> {
+        let path = Self::state_file_path(base_dir);
+        if !path.exists() {
+            return Ok(());
+        }
+
+        let data = match fs::read_to_string(&path) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+
+        let state: AppStateStorage = match serde_json::from_str(&data) {
+            Ok(s) => s,
+            Err(_) => return Ok(()),
+        };
+
+        if let Some(ref lock) = state.instance_lock {
+            let current_pid = std::process::id();
+            if lock.pid != current_pid {
+                if is_process_alive(lock.pid) {
+                    anyhow::bail!(
+                        "Another instance of grav-aria2-tui is already running in {:?} (PID: {}, aria2c PID: {:?})",
+                        base_dir,
+                        lock.pid,
+                        lock.aria2_pid
+                    );
+                } else {
+                    log::warn!(
+                        "Detected stale instance lock from dead process (PID: {}). Reclaiming lock.",
+                        lock.pid
+                    );
+                    if let Some(apid) = lock.aria2_pid {
+                        if is_process_alive(apid) {
+                            log::warn!("Terminating orphaned aria2c process (PID: {}).", apid);
+                            terminate_process(apid);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Records an instance lock on disk for `base_dir`, binding the current process ID and optional aria2c PID.
+    /// Fails if another living process currently holds the lock.
+    pub fn record_lock_on_disk(base_dir: &Path, aria2_pid: Option<u32>) -> Result<InstanceLock> {
+        Self::check_lock(base_dir)?;
+
+        let mut state = Self::load(base_dir).unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let lock = InstanceLock {
+            pid: std::process::id(),
+            aria2_pid,
+            created_at: now,
+        };
+
+        state.instance_lock = Some(lock.clone());
+        state.save(base_dir)?;
+        Ok(lock)
+    }
+
+    /// Releases any instance lock on disk for `base_dir` if owned by the current process.
+    pub fn release_lock_on_disk(base_dir: &Path) {
+        let path = Self::state_file_path(base_dir);
+        if !path.exists() {
+            return;
+        }
+
+        if let Ok(mut state) = Self::load(base_dir) {
+            if let Some(ref lock) = state.instance_lock {
+                if lock.pid == std::process::id() {
+                    state.instance_lock = None;
+                    let _ = state.save(base_dir);
+                }
+            }
+        }
+    }
+
+    /// Acquires an instance lock for this AppStateStorage instance and persists it to disk.
+    #[allow(dead_code)]
+    pub fn acquire_instance_lock(
+        &mut self,
+        base_dir: &Path,
+        aria2_pid: Option<u32>,
+    ) -> Result<InstanceLock> {
+        let lock = Self::record_lock_on_disk(base_dir, aria2_pid)?;
+        self.instance_lock = Some(lock.clone());
+        Ok(lock)
+    }
+
+    /// Releases this instance's lock and updates state on disk.
+    pub fn release_instance_lock(&mut self, base_dir: &Path) -> Result<()> {
+        self.instance_lock = None;
+        self.save(base_dir)?;
         Ok(())
     }
 
@@ -996,6 +1111,99 @@ mod tests {
         let torrent_file = meta_dir.join(format!("{}.torrent", info_hash));
         assert!(torrent_file.is_file(), "file must be moved into .torrent/");
         assert!(!dup_file.exists(), "file in base_dir must be removed!");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_state_instance_lock_lifecycle() {
+        let temp_dir = std::env::temp_dir().join(format!("grav_lock_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        // 1. Initial directory: check_lock must succeed
+        assert!(AppStateStorage::check_lock(&temp_dir).is_ok());
+
+        // 2. Acquire instance lock
+        let mut state = AppStateStorage::load(&temp_dir).unwrap();
+        let lock = state.acquire_instance_lock(&temp_dir, Some(5555)).unwrap();
+        assert_eq!(lock.pid, std::process::id());
+        assert_eq!(lock.aria2_pid, Some(5555));
+
+        // 3. Verify state.json on disk contains the lock
+        let on_disk = AppStateStorage::load(&temp_dir).unwrap();
+        assert!(on_disk.instance_lock.is_some());
+        let disk_lock = on_disk.instance_lock.as_ref().unwrap();
+        assert_eq!(disk_lock.pid, std::process::id());
+        assert_eq!(disk_lock.aria2_pid, Some(5555));
+
+        // 4. check_lock for the same process returns Ok
+        assert!(AppStateStorage::check_lock(&temp_dir).is_ok());
+
+        // 5. Stale lock from dead process: simulate dead PID
+        let mut stale_state = AppStateStorage::load(&temp_dir).unwrap();
+        stale_state.instance_lock = Some(InstanceLock {
+            pid: 99_999_999,
+            aria2_pid: None,
+            created_at: 100,
+        });
+        stale_state.save(&temp_dir).unwrap();
+
+        // check_lock should detect that PID 99_999_999 is dead and allow acquiring
+        assert!(AppStateStorage::check_lock(&temp_dir).is_ok());
+
+        // 6. Release lock clears it from disk
+        state.release_instance_lock(&temp_dir).unwrap();
+        let after_release = AppStateStorage::load(&temp_dir).unwrap();
+        assert!(after_release.instance_lock.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_state_instance_lock_conflict_with_active_process() {
+        let temp_dir = std::env::temp_dir().join(format!("grav_conflict_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        // Spawn a real child process that sleeps
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("powershell")
+            .arg("-Command")
+            .arg("Start-Sleep -Seconds 10")
+            .spawn()
+            .unwrap();
+
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+
+        let foreign_pid = child.id();
+
+        // Write foreign active lock to state.json
+        let mut state = AppStateStorage::load(&temp_dir).unwrap();
+        state.instance_lock = Some(InstanceLock {
+            pid: foreign_pid,
+            aria2_pid: None,
+            created_at: 100,
+        });
+        state.save(&temp_dir).unwrap();
+
+        // 1. check_lock must fail because the foreign process is alive
+        let err = AppStateStorage::check_lock(&temp_dir);
+        assert!(err.is_err(), "check_lock must fail when foreign process is alive");
+        let msg = err.err().unwrap().to_string();
+        assert!(msg.contains("Another instance of grav-aria2-tui is already running"));
+
+        // 2. Kill the foreign process
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Brief delay to allow OS process table to reflect termination
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // 3. check_lock must now succeed because the process is dead (stale lock reclaimed)
+        assert!(AppStateStorage::check_lock(&temp_dir).is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

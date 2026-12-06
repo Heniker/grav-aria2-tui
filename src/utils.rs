@@ -141,6 +141,84 @@ pub fn format_eta(seconds: Option<u64>) -> String {
     }
 }
 
+/// Checks if a process with the given PID is currently alive on the system.
+#[cfg(windows)]
+pub fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // ERROR_ACCESS_DENIED = 5: process exists but belongs to different security context
+            return GetLastError() == 5;
+        }
+
+        let mut exit_code: u32 = 0;
+        let res = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+
+        res != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+/// Attempts to terminate a process by PID.
+#[cfg(windows)]
+pub fn terminate_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            let _ = TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn terminate_process(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn is_process_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn terminate_process(_pid: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +327,15 @@ mod tests {
             vec!["linux".to_string(), "iso".to_string(), "distro".to_string()]
         );
         assert!(parse_tag_string("   ").is_empty());
+    }
+
+    #[test]
+    fn test_is_process_alive() {
+        // Current process must be alive
+        assert!(is_process_alive(std::process::id()));
+        // PID 0 is not a valid alive application process
+        assert!(!is_process_alive(0));
+        // Absurd PID that cannot exist
+        assert!(!is_process_alive(99_999_999));
     }
 }

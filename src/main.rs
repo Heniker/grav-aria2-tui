@@ -54,6 +54,10 @@ async fn main() -> Result<()> {
     let mut state = AppStateStorage::load(&base_dir)
         .with_context(|| format!("Failed to initialize app state in {:?}", meta_dir))?;
 
+    // Check directory lock before performing startup sync or spawning aria2c
+    AppStateStorage::check_lock(&base_dir)
+        .with_context(|| format!("Download directory {:?} is locked", base_dir))?;
+
     // Startup sync: prune missing payload torrents & detect untracked .torrent files
     let startup_scan = state
         .sync_on_startup(&base_dir)
@@ -69,6 +73,11 @@ async fn main() -> Result<()> {
     )
     .await
     .context("Failed to initialize or spawn aria2c process")?;
+
+    // Synchronize in-memory state with the instance lock recorded on disk
+    if let Some(ref lock) = process_mgr.instance_lock {
+        state.instance_lock = Some(lock.clone());
+    }
 
     // 4. Set up channels between the UI and background worker
     let (action_tx, action_rx) = mpsc::channel::<Action>(100);
@@ -88,11 +97,13 @@ async fn main() -> Result<()> {
         worker.run().await;
     });
 
-    // 5. Install a panic hook that always restores the terminal
+    // 5. Install a panic hook that always restores the terminal and cleans lock
     let orig_hook = std::panic::take_hook();
+    let panic_base_dir = base_dir.clone();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
         let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        AppStateStorage::release_lock_on_disk(&panic_base_dir);
         orig_hook(panic_info);
     }));
 
