@@ -2,10 +2,28 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::utils::{clean_path, is_process_alive, safe_payload_path, terminate_process};
+use crate::utils::{
+    clean_path, is_process_alive, safe_payload_path, sanitize_windows_filename, terminate_process,
+};
+
+static SAVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let a_str = clean_path(a).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    let b_str = clean_path(b).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    #[cfg(windows)]
+    {
+        a_str.eq_ignore_ascii_case(&b_str)
+    }
+    #[cfg(not(windows))]
+    {
+        a_str == b_str
+    }
+}
 
 fn default_zero() -> String {
     "0".to_string()
@@ -60,6 +78,8 @@ pub struct TorrentMetadata {
     pub is_complete: bool,
     #[serde(default)]
     pub awaiting_file_selection: bool,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 impl TorrentMetadata {
@@ -83,6 +103,7 @@ impl TorrentMetadata {
             seed_time: global.default_seed_time.clone(),
             is_complete: false,
             awaiting_file_selection: false,
+            size_bytes: 0,
         }
     }
 }
@@ -121,38 +142,98 @@ pub struct StartupScanResult {
     pub new_untracked: Vec<NewTorrentCandidate>,
 }
 
-/// Checks if payload files or directory for a torrent exist in base_dir
-pub fn check_torrent_payload_exists(base_dir: &Path, name: &str, info_hash: &str) -> bool {
-    // 1. Check using entry name
-    if !name.is_empty() && !name.starts_with("[Magnet]") {
-        let p = base_dir.join(name);
+/// Returns true if a torrent name is an empty or temporary placeholder magnet label.
+pub fn is_placeholder_name(name: &str, info_hash: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(info_hash)
+        || trimmed.starts_with("[Magnet]")
+        || trimmed.starts_with("Magnet (")
+}
+
+fn check_candidate_payload_name(base_dir: &Path, name: &str) -> bool {
+    if let Some(p) = safe_payload_path(base_dir, name) {
         if p.exists() {
             return true;
         }
     }
+    let sanitized = sanitize_windows_filename(name);
+    if sanitized != name {
+        if let Some(p) = safe_payload_path(base_dir, &sanitized) {
+            if p.exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks if payload files or directory for a torrent exist in base_dir.
+pub fn check_torrent_payload_exists(base_dir: &Path, name: &str, info_hash: &str) -> bool {
+    // 1. Check using entry name (validated via safe_payload_path to avoid matching '.' or '.torrent')
+    if !is_placeholder_name(name, info_hash) && check_candidate_payload_name(base_dir, name) {
+        return true;
+    }
 
     // 2. Check using bencoded name from .torrent file if available
-    let meta_dir = AppStateStorage::torrent_meta_dir(base_dir);
-    let torrent_file = meta_dir.join(format!("{}.torrent", info_hash.to_lowercase()));
-    if torrent_file.is_file() {
-        if let Ok(bytes) = fs::read(&torrent_file) {
-            if let Some((_, bencode_name)) = parse_torrent_info(&bytes) {
-                if !bencode_name.is_empty() {
-                    let p = base_dir.join(&bencode_name);
-                    if p.exists() {
-                        return true;
-                    }
-                }
-            }
+    if let Some(details) = read_archived_torrent_details(base_dir, info_hash) {
+        if check_candidate_payload_name(base_dir, &details.name) {
+            return true;
         }
     }
 
     false
 }
 
+/// Reads and parses archived `<base_dir>/.torrent/<hash>.torrent` if present.
+pub fn read_archived_torrent_details(base_dir: &Path, info_hash: &str) -> Option<TorrentDetails> {
+    let meta_dir = AppStateStorage::torrent_meta_dir(base_dir);
+    let torrent_file = meta_dir.join(format!("{}.torrent", info_hash.to_lowercase()));
+    if !torrent_file.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&torrent_file).ok()?;
+    parse_torrent_details(&bytes)
+}
+
 impl AppStateStorage {
     pub fn state_file_path(base_dir: &Path) -> PathBuf {
         base_dir.join(".torrent").join("state.json")
+    }
+
+    pub fn os_lock_file_path(base_dir: &Path) -> PathBuf {
+        base_dir.join(".torrent").join(".instance.lock")
+    }
+
+    /// Acquires an exclusive non-blocking OS advisory lock on `.torrent/.instance.lock`.
+    /// The returned `File` handle must be kept alive for as long as the instance owns the directory.
+    pub fn acquire_os_lock(base_dir: &Path) -> Result<File> {
+        let meta_dir = Self::torrent_meta_dir(base_dir);
+        if !meta_dir.exists() {
+            fs::create_dir_all(&meta_dir)
+                .with_context(|| format!("Failed to create .torrent metadata dir {:?}", meta_dir))?;
+        }
+        let lock_path = Self::os_lock_file_path(base_dir);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open directory lock file {:?}", lock_path))?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                anyhow::bail!(
+                    "Another instance of grav-aria2-tui is already running in {:?}",
+                    base_dir
+                );
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("Failed to lock {:?}", lock_path))
+            }
+        }
     }
 
     pub fn torrent_meta_dir(base_dir: &Path) -> PathBuf {
@@ -189,19 +270,35 @@ impl AppStateStorage {
         }
 
         let path = Self::state_file_path(base_dir);
-        let tmp_path = base_dir.join(".torrent").join("state.json.tmp");
+        let seq = SAVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = meta_dir.join(format!("state.json.{}.{}.tmp", std::process::id(), seq));
 
         let json = serde_json::to_string_pretty(self)
             .context("Failed to serialize app state to JSON")?;
 
-        fs::write(&tmp_path, json)
-            .with_context(|| format!("Failed to write temporary state file {:?}", tmp_path))?;
-
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            // On Windows rename fails if target exists in some cases, so fallback to copy/remove
-            let _ = fs::copy(&tmp_path, &path);
+        if let Err(e) = fs::write(&tmp_path, json) {
             let _ = fs::remove_file(&tmp_path);
-            log::debug!("Used fallback save for state.json: {:?}", e);
+            return Err(e)
+                .with_context(|| format!("Failed to write temporary state file {:?}", tmp_path));
+        }
+
+        if let Err(rename_err) = fs::rename(&tmp_path, &path) {
+            // Retry briefly in case a file watcher/indexer on Windows holds the destination
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if let Err(retry_err) = fs::rename(&tmp_path, &path) {
+                let copy_res = fs::copy(&tmp_path, &path);
+                let _ = fs::remove_file(&tmp_path);
+                copy_res.with_context(|| {
+                    format!(
+                        "Failed to persist state file {:?} (rename errors: {:?}, {:?})",
+                        path, rename_err, retry_err
+                    )
+                })?;
+                log::debug!(
+                    "Used copy fallback for state.json after rename failed: {:?}",
+                    retry_err
+                );
+            }
         }
 
         Ok(())
@@ -209,22 +306,26 @@ impl AppStateStorage {
 
     /// Checks if an active instance of the application is currently running in `base_dir`.
     /// Returns Ok(()) if no active lock exists or if a stale lock was detected and cleaned up.
-    /// Returns Err if another living process currently holds the lock.
+    /// Returns Err if another living process currently holds the lock, or if state.json exists
+    /// and cannot be read or parsed safely.
     pub fn check_lock(base_dir: &Path) -> Result<()> {
         let path = Self::state_file_path(base_dir);
-        if !path.exists() {
-            return Ok(());
-        }
-
         let data = match fs::read_to_string(&path) {
             Ok(d) => d,
-            Err(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to read state file {:?} while checking directory lock", path)
+                });
+            }
         };
 
-        let state: AppStateStorage = match serde_json::from_str(&data) {
-            Ok(s) => s,
-            Err(_) => return Ok(()),
-        };
+        let state: AppStateStorage = serde_json::from_str(&data).with_context(|| {
+            format!(
+                "State file {:?} could not be parsed; refusing to overwrite existing state",
+                path
+            )
+        })?;
 
         if let Some(ref lock) = state.instance_lock {
             let current_pid = std::process::id();
@@ -255,11 +356,11 @@ impl AppStateStorage {
     }
 
     /// Records an instance lock on disk for `base_dir`, binding the current process ID and optional aria2c PID.
-    /// Fails if another living process currently holds the lock.
+    /// Fails if another living process currently holds the lock or if existing state cannot be loaded.
     pub fn record_lock_on_disk(base_dir: &Path, aria2_pid: Option<u32>) -> Result<InstanceLock> {
         Self::check_lock(base_dir)?;
 
-        let mut state = Self::load(base_dir).unwrap_or_default();
+        let mut state = Self::load(base_dir)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -294,7 +395,7 @@ impl AppStateStorage {
     }
 
     /// Acquires an instance lock for this AppStateStorage instance and persists it to disk.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn acquire_instance_lock(
         &mut self,
         base_dir: &Path,
@@ -436,21 +537,8 @@ impl AppStateStorage {
                                             // Ensure any duplicate in base_dir or unrenamed file is cleaned up!
                                             let _ = archive_torrent_file(&path, base_dir, &key);
                                         }
-                                    } else if let Some(stem) = path.file_stem() {
-                                        let stem_str = stem.to_string_lossy().to_lowercase();
-                                        if stem_str.len() == 40 && stem_str.chars().all(|c| c.is_ascii_hexdigit()) {
-                                            let key = stem_str.clone();
-                                            if !self.torrents.contains_key(&key) && seen_keys.insert(key.clone()) {
-                                                new_untracked.push(NewTorrentCandidate {
-                                                    info_hash: key.clone(),
-                                                    name: key,
-                                                    file_path: path.clone(),
-                                                    selected: true,
-                                                });
-                                            } else if self.torrents.contains_key(&key) {
-                                                let _ = archive_torrent_file(&path, base_dir, &key);
-                                            }
-                                        }
+                                    } else {
+                                        log::warn!("Skipping unparseable .torrent file {:?}", path);
                                     }
                                 }
                             }
@@ -496,75 +584,59 @@ pub fn archive_torrent_file(source: &Path, base_dir: &Path, info_hash: &str) -> 
         source.to_path_buf()
     };
 
-    let clean_source = clean_path(&resolved_source);
-    let clean_dest = clean_path(&dest_path);
-    let clean_dest_dir = clean_path(&dest_dir);
-    let clean_base_dir = clean_path(base_dir);
+    let abs_dest_dir = fs::canonicalize(&dest_dir)
+        .map(clean_path)
+        .unwrap_or_else(|_| clean_path(&dest_dir));
+    let abs_base = fs::canonicalize(base_dir)
+        .map(clean_path)
+        .unwrap_or_else(|_| clean_path(base_dir));
+    let abs_dest = abs_dest_dir.join(&dest_filename);
 
-    let is_same = clean_source
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&clean_dest.to_string_lossy());
+    let abs_source = if resolved_source.is_absolute() {
+        clean_path(&resolved_source)
+    } else if let Ok(canon) = fs::canonicalize(&resolved_source) {
+        clean_path(&canon)
+    } else {
+        clean_path(abs_base.join(&resolved_source))
+    };
 
-    if !is_same && clean_source.exists() {
-        let abs_source = if clean_source.is_absolute() {
-            clean_source.clone()
-        } else if let Ok(canon) = std::fs::canonicalize(&resolved_source) {
-            clean_path(&canon)
-        } else {
-            clean_path(base_dir.join(&clean_source))
-        };
+    let is_same = paths_equal_platform(&abs_source, &abs_dest)
+        || paths_equal_platform(&clean_path(&resolved_source), &clean_path(&dest_path));
 
-        let abs_base = if clean_base_dir.is_absolute() {
-            clean_base_dir.clone()
-        } else if let Ok(canon) = std::fs::canonicalize(base_dir) {
-            clean_path(&canon)
-        } else {
-            clean_base_dir.clone()
-        };
-
-        let parent_str = abs_source
+    if !is_same && resolved_source.exists() {
+        let is_internal = abs_source
             .parent()
-            .map(|p| clean_path(p).to_string_lossy().to_string())
-            .unwrap_or_default();
-        let base_str = abs_base
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_string();
-        let dest_dir_str = clean_dest_dir
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .to_string();
-        let parent_clean = parent_str.trim_end_matches(['\\', '/']);
+            .is_some_and(|parent| {
+                paths_equal_platform(parent, &abs_base)
+                    || paths_equal_platform(parent, &abs_dest_dir)
+            });
 
-        let is_internal = parent_clean.eq_ignore_ascii_case(&base_str)
-            || parent_clean.eq_ignore_ascii_case(&dest_dir_str)
-            || abs_source.starts_with(&abs_base);
+        let remove_internal_source = || {
+            let _ = fs::remove_file(&resolved_source);
+            if abs_source != resolved_source && abs_source.exists() {
+                let _ = fs::remove_file(&abs_source);
+            }
+        };
 
         if dest_path.exists() {
             if is_internal {
-                let _ = fs::remove_file(&clean_source);
-                if abs_source != clean_source && abs_source.exists() {
-                    let _ = fs::remove_file(&abs_source);
-                }
+                remove_internal_source();
             }
         } else if is_internal {
-            if fs::rename(&clean_source, &dest_path).is_err() {
-                fs::copy(&clean_source, &dest_path).with_context(|| {
+            if fs::rename(&resolved_source, &dest_path).is_err() {
+                fs::copy(&resolved_source, &dest_path).with_context(|| {
                     format!(
                         "Failed to copy torrent file {:?} to {:?}",
-                        clean_source, dest_path
+                        resolved_source, dest_path
                     )
                 })?;
-                let _ = fs::remove_file(&clean_source);
-                if abs_source != clean_source && abs_source.exists() {
-                    let _ = fs::remove_file(&abs_source);
-                }
+                remove_internal_source();
             }
         } else {
-            fs::copy(&clean_source, &dest_path).with_context(|| {
+            fs::copy(&resolved_source, &dest_path).with_context(|| {
                 format!(
                     "Failed to copy torrent file {:?} to {:?}",
-                    clean_source, dest_path
+                    resolved_source, dest_path
                 )
             })?;
         }
@@ -606,8 +678,27 @@ pub fn detect_and_move_saved_metadata(base_dir: &Path, info_hash: &str) -> Optio
     None
 }
 
-// Minimal, safe bencode parser to extract the info_hash and name from .torrent files
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentFileEntry {
+    pub path: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentDetails {
+    pub info_hash: String,
+    pub name: String,
+    pub total_size: u64,
+    pub files: Vec<TorrentFileEntry>,
+}
+
+// Minimal, safe bencode parser to extract the info_hash, name, and file list from .torrent files
 pub fn parse_torrent_info(bytes: &[u8]) -> Option<(String, String)> {
+    let details = parse_torrent_details(bytes)?;
+    Some((details.info_hash, details.name))
+}
+
+pub fn parse_torrent_details(bytes: &[u8]) -> Option<TorrentDetails> {
     let mut parser = BencodeParser::new(bytes);
     parser.parse_torrent()
 }
@@ -639,18 +730,39 @@ impl<'a> BencodeParser<'a> {
         Some(b)
     }
 
+    fn read_int(&mut self) -> Option<i64> {
+        if self.advance()? != b'i' {
+            return None;
+        }
+        let start = self.idx;
+        if self.peek() == Some(b'-') {
+            self.advance();
+        }
+        let digits_start = self.idx;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.advance();
+            } else if b == b'e' {
+                if self.idx == digits_start {
+                    return None;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.idx]).ok()?;
+                self.advance();
+                return s.parse::<i64>().ok();
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
     // Skips a complete bencoded value and returns its slice [start..end]
     fn skip_value(&mut self) -> Option<&'a [u8]> {
         let start = self.idx;
         match self.peek()? {
             b'i' => {
-                self.advance();
-                while let Some(b) = self.advance() {
-                    if b == b'e' {
-                        return Some(&self.bytes[start..self.idx]);
-                    }
-                }
-                None
+                self.read_int()?;
+                Some(&self.bytes[start..self.idx])
             }
             b'l' => {
                 if self.depth >= MAX_BENCODE_DEPTH {
@@ -695,16 +807,21 @@ impl<'a> BencodeParser<'a> {
 
     fn read_length(&mut self) -> Option<usize> {
         let mut len_str = String::new();
+        let mut saw_colon = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
                 len_str.push(b as char);
                 self.advance();
             } else if b == b':' {
                 self.advance();
+                saw_colon = true;
                 break;
             } else {
                 return None;
             }
+        }
+        if !saw_colon {
+            return None;
         }
         len_str.parse::<usize>().ok()
     }
@@ -721,17 +838,85 @@ impl<'a> BencodeParser<'a> {
         }
     }
 
-    pub fn parse_torrent(&mut self) -> Option<(String, String)> {
+    fn read_string_list(&mut self) -> Option<Vec<String>> {
+        if self.depth >= MAX_BENCODE_DEPTH {
+            return None;
+        }
+        if self.advance()? != b'l' {
+            return None;
+        }
+        self.depth += 1;
+        let mut parts = Vec::new();
+        while self.peek()? != b'e' {
+            let segment = self.read_byte_string()?;
+            parts.push(String::from_utf8_lossy(segment).to_string());
+        }
+        self.advance(); // 'e'
+        self.depth -= 1;
+        Some(parts)
+    }
+
+    fn parse_info_files(&mut self) -> Option<Vec<TorrentFileEntry>> {
+        if self.depth >= MAX_BENCODE_DEPTH {
+            return None;
+        }
+        if self.advance()? != b'l' {
+            return None;
+        }
+        self.depth += 1;
+        let mut entries = Vec::new();
+        while self.peek()? != b'e' {
+            if self.depth >= MAX_BENCODE_DEPTH || self.advance()? != b'd' {
+                return None;
+            }
+            self.depth += 1;
+            let mut length: Option<u64> = None;
+            let mut path_parts: Option<Vec<String>> = None;
+            while self.peek()? != b'e' {
+                let k = self.read_byte_string()?;
+                if k == b"length" {
+                    let v = self.read_int()?;
+                    if v < 0 {
+                        return None;
+                    }
+                    length = Some(v as u64);
+                } else if k == b"path.utf-8" || (k == b"path" && path_parts.is_none()) {
+                    path_parts = Some(self.read_string_list()?);
+                } else {
+                    self.skip_value()?;
+                }
+            }
+            self.advance(); // 'e' of file dict
+            self.depth -= 1;
+            if let (Some(len), Some(parts)) = (length, path_parts) {
+                entries.push(TorrentFileEntry {
+                    path: parts.join("/"),
+                    length: len,
+                });
+            }
+        }
+        self.advance(); // 'e' of files list
+        self.depth -= 1;
+        Some(entries)
+    }
+
+    pub fn parse_torrent(&mut self) -> Option<TorrentDetails> {
         // Must start with 'd'
         if self.advance()? != b'd' {
             return None;
         }
+        self.depth = 1;
 
         let mut info_bytes: Option<&'a [u8]> = None;
         let mut name: Option<String> = None;
+        let mut single_length: Option<u64> = None;
+        let mut multi_files: Option<Vec<TorrentFileEntry>> = None;
+        let mut saw_root_end = false;
 
         while let Some(ch) = self.peek() {
             if ch == b'e' {
+                self.advance();
+                saw_root_end = true;
                 break;
             }
             let key = self.read_byte_string()?;
@@ -740,29 +925,48 @@ impl<'a> BencodeParser<'a> {
                 let slice = self.skip_value()?;
                 info_bytes = Some(slice);
 
-                // Parse inside info dictionary to find name
-                let mut info_parser = BencodeParser::new(&self.bytes[start..start + slice.len()]);
-                if info_parser.advance() == Some(b'd') {
-                    while let Some(b) = info_parser.peek() {
-                        if b == b'e' {
-                            break;
-                        }
-                        if let Some(k) = info_parser.read_byte_string() {
-                            if k == b"name.utf-8" || (k == b"name" && name.is_none()) {
-                                if let Some(v) = info_parser.read_byte_string() {
-                                    name = Some(String::from_utf8_lossy(v).to_string());
-                                }
-                            } else {
-                                info_parser.skip_value();
-                            }
-                        } else {
-                            break;
-                        }
+                // Parse inside info dictionary to extract name and files/length
+                let mut info_parser = BencodeParser {
+                    bytes: &self.bytes[start..start + slice.len()],
+                    idx: 0,
+                    depth: 1,
+                };
+                if info_parser.advance() != Some(b'd') {
+                    return None;
+                }
+                let mut saw_info_end = false;
+                while let Some(b) = info_parser.peek() {
+                    if b == b'e' {
+                        info_parser.advance();
+                        saw_info_end = true;
+                        break;
                     }
+                    let k = info_parser.read_byte_string()?;
+                    if k == b"name.utf-8" || (k == b"name" && name.is_none()) {
+                        let v = info_parser.read_byte_string()?;
+                        name = Some(String::from_utf8_lossy(v).to_string());
+                    } else if k == b"length" {
+                        let v = info_parser.read_int()?;
+                        if v < 0 {
+                            return None;
+                        }
+                        single_length = Some(v as u64);
+                    } else if k == b"files" {
+                        multi_files = Some(info_parser.parse_info_files()?);
+                    } else {
+                        info_parser.skip_value()?;
+                    }
+                }
+                if !saw_info_end {
+                    return None;
                 }
             } else {
                 self.skip_value()?;
             }
+        }
+
+        if !saw_root_end {
+            return None;
         }
 
         let info = info_bytes?;
@@ -770,8 +974,43 @@ impl<'a> BencodeParser<'a> {
         hasher.update(info);
         let hash = hasher.finalize();
         let info_hash = hex::encode(hash);
+        let torrent_name = name.unwrap_or_default();
 
-        Some((info_hash, name.unwrap_or_default()))
+        let (files, total_size) = if let Some(mut entries) = multi_files {
+            if !torrent_name.is_empty() {
+                for entry in &mut entries {
+                    entry.path = if entry.path.is_empty() {
+                        torrent_name.clone()
+                    } else {
+                        format!("{}/{}", torrent_name, entry.path)
+                    };
+                }
+            }
+            let total = entries.iter().map(|e| e.length).sum();
+            (entries, total)
+        } else if let Some(len) = single_length {
+            let file_path = if torrent_name.is_empty() {
+                info_hash.clone()
+            } else {
+                torrent_name.clone()
+            };
+            (
+                vec![TorrentFileEntry {
+                    path: file_path,
+                    length: len,
+                }],
+                len,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+
+        Some(TorrentDetails {
+            info_hash,
+            name: torrent_name,
+            total_size,
+            files,
+        })
     }
 }
 
@@ -795,12 +1034,8 @@ mod tests {
         let mut deeply_nested = Vec::new();
         deeply_nested.push(b'd');
         deeply_nested.extend_from_slice(b"4:info");
-        for _ in 0..100 {
-            deeply_nested.push(b'l');
-        }
-        for _ in 0..100 {
-            deeply_nested.push(b'e');
-        }
+        deeply_nested.extend(vec![b'l'; 100]);
+        deeply_nested.extend(vec![b'e'; 100]);
         deeply_nested.push(b'e');
 
         let res = parse_torrent_info(&deeply_nested);
@@ -1204,6 +1439,87 @@ mod tests {
 
         // 3. check_lock must now succeed because the process is dead (stale lock reclaimed)
         assert!(AppStateStorage::check_lock(&temp_dir).is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bencode_details_single_and_multifile_and_truncated() {
+        // Multi-file torrent: files before name
+        let multi = b"d4:infod5:filesld6:lengthi100e4:pathl3:sub5:a.txteed6:lengthi250e4:pathl5:b.bineee4:name6:MyPack12:piece lengthi16384eee";
+        let details = parse_torrent_details(multi).expect("valid multi-file torrent");
+        assert_eq!(details.name, "MyPack");
+        assert_eq!(details.total_size, 350);
+        assert_eq!(
+            details.files,
+            vec![
+                TorrentFileEntry {
+                    path: "MyPack/sub/a.txt".to_string(),
+                    length: 100
+                },
+                TorrentFileEntry {
+                    path: "MyPack/b.bin".to_string(),
+                    length: 250
+                },
+            ]
+        );
+
+        // Truncated root dict missing closing 'e' must fail
+        let truncated = b"d4:infod4:name4:test12:piece lengthi16384ee";
+        assert!(parse_torrent_details(truncated).is_none());
+
+        // Invalid integer in info dict must fail
+        let bad_int = b"d4:infod4:name4:test6:lengthiabceee";
+        assert!(parse_torrent_details(bad_int).is_none());
+    }
+
+    #[test]
+    fn test_archive_torrent_file_preserves_canonical_when_source_is_relative_dot() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_archive_rel_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&temp_dir);
+        let meta_dir = AppStateStorage::torrent_meta_dir(&temp_dir);
+        let _ = fs::create_dir_all(&meta_dir);
+
+        let raw_torrent = b"d4:infod4:name4:test12:piece lengthi16384eee";
+        let (info_hash, _) = parse_torrent_info(raw_torrent).unwrap();
+        let canonical = meta_dir.join(format!("{}.torrent", info_hash));
+        fs::write(&canonical, raw_torrent).unwrap();
+
+        // Source uses a non-canonical ./ segment pointing to the exact same canonical file
+        let dotted = meta_dir.join(".").join(format!("{}.torrent", info_hash));
+        let res = archive_torrent_file(&dotted, &temp_dir, &info_hash).unwrap();
+        assert!(res.is_file());
+        assert!(
+            canonical.is_file(),
+            "canonical .torrent file must not be deleted!"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_check_payload_exists_windows_sanitized_name() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_sanitized_payload_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&temp_dir);
+
+        let hash = "1122334455667788990011223344556677889900";
+        let raw_name = "Movie: Part 1?";
+        let disk_name = "Movie_ Part 1_";
+        fs::create_dir_all(temp_dir.join(disk_name)).unwrap();
+
+        assert!(check_torrent_payload_exists(&temp_dir, raw_name, hash));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

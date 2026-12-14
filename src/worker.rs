@@ -1,18 +1,22 @@
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::app::{Action, FileSelectionItem, TorrentItem, TorrentStatus, WorkerMessage};
+use crate::app::{
+    Action, DaemonStatus, FileSelectionItem, TorrentItem, TorrentStatus, WorkerMessage,
+};
 use crate::process::ProcessManager;
-use crate::rpc::DownloadStatus;
+use crate::rpc::{DownloadStatus, FileInfo, GlobalStat};
 use crate::state::{
-    AppStateStorage, TorrentMetadata, archive_torrent_file, detect_and_move_saved_metadata,
-    parse_torrent_info,
+    AppStateStorage, GlobalLimitsConfig, TorrentMetadata, archive_torrent_file,
+    detect_and_move_saved_metadata, is_placeholder_name, parse_torrent_details, parse_torrent_info,
+    read_archived_torrent_details,
 };
 use crate::utils::{
-    clean_path, clean_path_str, extract_hash_from_magnet, safe_payload_path, strip_quotes,
+    clean_path, clean_path_str, extract_hash_from_magnet, is_magnet_uri, safe_payload_path,
+    sanitize_windows_filename, strip_quotes, validate_non_negative_number, validate_rate_limit,
 };
 
 // ---------------------------------------------------------------------------
@@ -28,12 +32,37 @@ pub struct AppWorker {
     pub action_rx: Receiver<Action>,
     pub worker_tx: Sender<WorkerMessage>,
     pub state_dirty: bool,
+    archived_hashes: HashSet<String>,
+    last_items: Vec<TorrentItem>,
 }
 
 impl AppWorker {
+    pub fn new(
+        base_dir: PathBuf,
+        process_mgr: ProcessManager,
+        state: AppStateStorage,
+        action_rx: Receiver<Action>,
+        worker_tx: Sender<WorkerMessage>,
+    ) -> Self {
+        Self {
+            base_dir,
+            process_mgr,
+            state,
+            pending_magnet_tags: HashMap::new(),
+            action_rx,
+            worker_tx,
+            state_dirty: false,
+            archived_hashes: HashSet::new(),
+            last_items: Vec::new(),
+        }
+    }
+
     pub async fn run(mut self) {
         // Initial cleanup of any stale metadata left from prior runs
         self.cleanup_stale_torrent_files_in_base_dir();
+
+        // Restore persisted global bandwidth & seeding defaults into the newly spawned aria2c
+        self.apply_saved_global_limits().await;
 
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
 
@@ -45,8 +74,12 @@ impl AppWorker {
                 action = self.action_rx.recv() => {
                     match action {
                         Some(Action::Quit) | None => {
-                            let _ = self.state.release_instance_lock(&self.base_dir);
+                            // Shut down aria2c before releasing the directory lock
                             self.process_mgr.shutdown().await;
+                            self.state.instance_lock = None;
+                            if self.state_dirty {
+                                let _ = self.state.save(&self.base_dir);
+                            }
                             break;
                         }
                         Some(act) => {
@@ -55,6 +88,40 @@ impl AppWorker {
                     }
                 }
             }
+        }
+    }
+
+    async fn apply_saved_global_limits(&self) {
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "max-overall-download-limit".to_string(),
+            serde_json::json!(self.state.global_limits.max_overall_download_limit),
+        );
+        opts.insert(
+            "max-overall-upload-limit".to_string(),
+            serde_json::json!(self.state.global_limits.max_overall_upload_limit),
+        );
+        if !self.state.global_limits.default_seed_ratio.is_empty() {
+            opts.insert(
+                "seed-ratio".to_string(),
+                serde_json::json!(self.state.global_limits.default_seed_ratio),
+            );
+        }
+        if !self.state.global_limits.default_seed_time.is_empty()
+            && self.state.global_limits.default_seed_time != "0"
+        {
+            opts.insert(
+                "seed-time".to_string(),
+                serde_json::json!(self.state.global_limits.default_seed_time),
+            );
+        }
+        if let Err(e) = self
+            .process_mgr
+            .client
+            .change_global_option(serde_json::Value::Object(opts))
+            .await
+        {
+            log::warn!("Failed to apply saved global limits to aria2c: {}", e);
         }
     }
 
@@ -74,7 +141,7 @@ impl AppWorker {
             }
             Action::BatchStart(hashes) => {
                 for h in hashes {
-                    self.start_or_resume(&h, false).await;
+                    self.start_or_resume_if_stopped(&h).await;
                 }
                 self.sync_aria2_and_state(true).await;
             }
@@ -99,9 +166,11 @@ impl AppWorker {
             Action::FetchFilesForSelection(info_hash) => {
                 self.fetch_files_for_selection(&info_hash).await;
             }
-            Action::ApplyFileSelection { info_hash, selected_indices } => {
+            Action::ApplyFileSelection {
+                info_hash,
+                selected_indices,
+            } => {
                 self.apply_file_selection(&info_hash, &selected_indices).await;
-                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::UpdateTags { info_hash, tags } => {
@@ -111,38 +180,77 @@ impl AppWorker {
                 }
                 self.sync_aria2_and_state(true).await;
             }
-            Action::UpdateTorrentOptions { info_hash, max_dl, max_ul, ratio, time } => {
-                self.update_torrent_options(&info_hash, max_dl, max_ul, ratio, time).await;
-                self.state_dirty = true;
+            Action::UpdateTorrentOptions {
+                info_hash,
+                max_dl,
+                max_ul,
+                ratio,
+                time,
+            } => {
+                self.update_torrent_options(&info_hash, max_dl, max_ul, ratio, time)
+                    .await;
                 self.sync_aria2_and_state(true).await;
             }
-            Action::UpdateGlobalOptions { max_dl, max_ul, ratio, time } => {
+            Action::UpdateGlobalOptions {
+                max_dl,
+                max_ul,
+                ratio,
+                time,
+            } => {
                 self.update_global_options(max_dl, max_ul, ratio, time).await;
-                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
-            Action::DeleteTorrent { info_hash, delete_files } => {
+            Action::DeleteTorrent {
+                info_hash,
+                delete_files,
+            } => {
                 self.delete_torrent(&info_hash, delete_files).await;
-                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
-            Action::ImportUntrackedTorrents { torrents, start_download } => {
-                // Clone global limits to avoid simultaneous borrow of self.state
+            Action::ImportUntrackedTorrents {
+                torrents,
+                start_download,
+            } => {
                 let global = self.state.global_limits.clone();
                 for candidate in torrents {
                     let key = candidate.info_hash.to_lowercase();
-                    if let Err(e) = archive_torrent_file(&candidate.file_path, &self.base_dir, &key) {
-                        log::error!("Failed to archive torrent file {:?}: {}", candidate.file_path, e);
+                    match archive_torrent_file(&candidate.file_path, &self.base_dir, &key) {
+                        Ok(archived) => {
+                            self.archived_hashes.insert(key.clone());
+                            let total_size = std::fs::read(&archived)
+                                .ok()
+                                .and_then(|b| parse_torrent_details(&b))
+                                .map(|d| d.total_size)
+                                .unwrap_or(0);
+                            let entry = self.state.torrents.entry(key.clone()).or_insert_with(|| {
+                                let mut meta = TorrentMetadata::new(
+                                    key.clone(),
+                                    candidate.name.clone(),
+                                    Vec::new(),
+                                    &global,
+                                );
+                                meta.size_bytes = total_size;
+                                meta
+                            });
+                            if entry.size_bytes == 0 && total_size > 0 {
+                                entry.size_bytes = total_size;
+                            }
+                            self.state_dirty = true;
+                        }
+                        Err(e) => {
+                            log::error!(
+                                "Failed to archive torrent file {:?}: {}",
+                                candidate.file_path,
+                                e
+                            );
+                            continue;
+                        }
                     }
 
-                    self.state.torrents.entry(key.clone()).or_insert_with(|| {
-                        TorrentMetadata::new(key.clone(), candidate.name.clone(), Vec::new(), &global)
-                    });
                     if start_download {
                         self.start_or_resume(&key, false).await;
                     }
                 }
-                self.state_dirty = true;
                 self.sync_aria2_and_state(true).await;
             }
             Action::Quit => {}
@@ -154,50 +262,36 @@ impl AppWorker {
     // -----------------------------------------------------------------------
 
     async fn sync_aria2_and_state(&mut self, _force: bool) {
-        let active = self.process_mgr.client.tell_active().await.unwrap_or_default();
-        let waiting = self
-            .process_mgr
-            .client
-            .tell_waiting(0, 1000)
-            .await
-            .unwrap_or_default();
-        let stopped = self
-            .process_mgr
-            .client
-            .tell_stopped(0, 1000)
-            .await
-            .unwrap_or_default();
-        let global_stat = self
-            .process_mgr
-            .client
-            .get_global_stat()
-            .await
-            .unwrap_or_default();
+        if let Some(exit_code) = self.process_mgr.check_child_exited() {
+            let reason = match exit_code {
+                Some(code) => format!("aria2c exited unexpectedly (code {})", code),
+                None => "aria2c terminated unexpectedly".to_string(),
+            };
+            self.send_disconnected_sync(reason).await;
+            return;
+        }
 
-        let global_opts = self
-            .process_mgr
-            .client
-            .get_global_option()
-            .await
-            .unwrap_or_default();
-        if let Some(dl) = global_opts
-            .get("max-overall-download-limit")
-            .and_then(|v| v.as_str())
-        {
-            if self.state.global_limits.max_overall_download_limit != dl {
-                self.state.global_limits.max_overall_download_limit = dl.to_string();
-                self.state_dirty = true;
+        let (active_res, waiting_res, stopped_res, stat_res) = tokio::join!(
+            self.process_mgr.client.tell_active(),
+            self.process_mgr.client.tell_waiting(0, 1000),
+            self.process_mgr.client.tell_stopped(0, 1000),
+            self.process_mgr.client.get_global_stat()
+        );
+
+        let (active, waiting, stopped, global_stat) = match (active_res, waiting_res, stopped_res, stat_res) {
+            (Ok(a), Ok(w), Ok(s), Ok(gs)) => (a, w, s, gs),
+            (a_res, w_res, s_res, gs_res) => {
+                let err = a_res
+                    .err()
+                    .or_else(|| w_res.err())
+                    .or_else(|| s_res.err())
+                    .or_else(|| gs_res.err())
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Unknown RPC error".to_string());
+                self.send_disconnected_sync(err).await;
+                return;
             }
-        }
-        if let Some(ul) = global_opts
-            .get("max-overall-upload-limit")
-            .and_then(|v| v.as_str())
-        {
-            if self.state.global_limits.max_overall_upload_limit != ul {
-                self.state.global_limits.max_overall_upload_limit = ul.to_string();
-                self.state_dirty = true;
-            }
-        }
+        };
 
         let mut live_by_hash: HashMap<String, DownloadStatus> = HashMap::new();
         let mut magnet_fetching: Vec<DownloadStatus> = Vec::new();
@@ -217,17 +311,28 @@ impl AppWorker {
                 magnet_fetching.push(d);
             } else if let Some(ref hash) = d.info_hash {
                 let h = hash.to_lowercase();
-                // Move any aria2-saved <hash>.torrent into our .torrent/ folder
-                if let Some(dest) = detect_and_move_saved_metadata(&self.base_dir, &h) {
-                    if let Ok(bytes) = std::fs::read(&dest) {
-                        if let Some((_, name)) = parse_torrent_info(&bytes) {
-                            if let Some(entry) = self.state.torrents.get_mut(&h) {
-                                if entry.name.is_empty()
-                                    || entry.name == h
-                                    || entry.name.starts_with("[Magnet]")
-                                {
-                                    entry.name = name;
-                                    self.state_dirty = true;
+                let needs_name_or_archive = !self.archived_hashes.contains(&h)
+                    || self
+                        .state
+                        .torrents
+                        .get(&h)
+                        .is_some_and(|e| is_placeholder_name(&e.name, &h));
+                if needs_name_or_archive {
+                    if let Some(dest) = detect_and_move_saved_metadata(&self.base_dir, &h) {
+                        self.archived_hashes.insert(h.clone());
+                        if let Ok(bytes) = std::fs::read(&dest) {
+                            if let Some(details) = parse_torrent_details(&bytes) {
+                                if let Some(entry) = self.state.torrents.get_mut(&h) {
+                                    if is_placeholder_name(&entry.name, &h)
+                                        && !details.name.is_empty()
+                                    {
+                                        entry.name = details.name;
+                                        self.state_dirty = true;
+                                    }
+                                    if entry.size_bytes == 0 && details.total_size > 0 {
+                                        entry.size_bytes = details.total_size;
+                                        self.state_dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -245,7 +350,9 @@ impl AppWorker {
                     if let Ok(next_stat) = self.process_mgr.client.tell_status(next_gid).await {
                         if let Some(ref hash) = next_stat.info_hash {
                             let h = hash.to_lowercase();
-                            let _ = detect_and_move_saved_metadata(&self.base_dir, &h);
+                            if detect_and_move_saved_metadata(&self.base_dir, &h).is_some() {
+                                self.archived_hashes.insert(h.clone());
+                            }
                             self.cleanup_stale_torrent_files_in_base_dir();
 
                             // Transfer pending tags from the metadata GID or hash
@@ -260,6 +367,7 @@ impl AppWorker {
                                 .as_ref()
                                 .and_then(|bt| bt.info.as_ref())
                                 .and_then(|i| i.name.clone());
+                            let total_bytes = next_stat.total_bytes();
 
                             let entry =
                                 self.state.torrents.entry(h.clone()).or_insert_with(|| {
@@ -270,40 +378,55 @@ impl AppWorker {
                                         &global,
                                     );
                                     meta.awaiting_file_selection = true;
+                                    meta.size_bytes = total_bytes;
                                     meta
                                 });
 
                             if let Some(rn) = real_name {
-                                if entry.name.is_empty()
-                                    || entry.name == h
-                                    || entry.name.starts_with("[Magnet]")
-                                {
+                                if is_placeholder_name(&entry.name, &h) {
                                     entry.name = rn;
                                 }
+                            }
+                            if entry.size_bytes == 0 && total_bytes > 0 {
+                                entry.size_bytes = total_bytes;
                             }
                             entry.awaiting_file_selection = true;
                             self.state_dirty = true;
 
+                            // Apply default seeding policies to the newly created torrent GID
+                            let mut seed_opts = serde_json::Map::new();
+                            if !entry.seed_ratio.is_empty() {
+                                seed_opts.insert(
+                                    "seed-ratio".to_string(),
+                                    serde_json::json!(entry.seed_ratio),
+                                );
+                            }
+                            if !entry.seed_time.is_empty() && entry.seed_time != "0" {
+                                seed_opts.insert(
+                                    "seed-time".to_string(),
+                                    serde_json::json!(entry.seed_time),
+                                );
+                            }
+                            if !seed_opts.is_empty() {
+                                let _ = self
+                                    .process_mgr
+                                    .client
+                                    .change_option(next_gid, serde_json::Value::Object(seed_opts))
+                                    .await;
+                            }
+
                             // Prompt user to select files
                             if let Ok(files) = self.process_mgr.client.get_files(next_gid).await {
-                                let selection_items: Vec<FileSelectionItem> = files
-                                    .into_iter()
-                                    .map(|f| FileSelectionItem {
-                                        index: f.index,
-                                        path: f.path,
-                                        length: f.length.parse().unwrap_or(0),
-                                        selected: f.selected == "true",
-                                    })
-                                    .collect();
+                                let selection_items = build_file_selection_items(files, None);
                                 let _ = self
                                     .worker_tx
                                     .send(WorkerMessage::AutoOpenFileSelection {
                                         info_hash: h.clone(),
-                                        gid: Some(next_gid.clone()),
                                         files: selection_items,
                                     })
                                     .await;
                             }
+
                             // Clean up the now-resolved metadata download result
                             let _ = self
                                 .process_mgr
@@ -311,8 +434,9 @@ impl AppWorker {
                                 .remove_download_result(&m.gid)
                                 .await;
 
-                            // Ensure any aria2-saved <hash>.torrent is moved into our .torrent/ folder
-                            let _ = detect_and_move_saved_metadata(&self.base_dir, &h);
+                            if detect_and_move_saved_metadata(&self.base_dir, &h).is_some() {
+                                self.archived_hashes.insert(h.clone());
+                            }
                         }
                     }
                 }
@@ -327,9 +451,6 @@ impl AppWorker {
             if let Some(live) = live_by_hash.remove(h) {
                 let total = live.total_bytes();
                 let completed = live.completed_bytes();
-                let uploaded = live.upload_bytes();
-                let dl_speed = live.download_speed_bps();
-                let ul_speed = live.upload_speed_bps();
                 let is_seeder = live.is_seeder();
 
                 let is_complete = meta.is_complete
@@ -340,76 +461,37 @@ impl AppWorker {
                     meta.is_complete = true;
                     self.state_dirty = true;
                 }
-
-                let status = TorrentStatus::from_aria2(
-                    &live.status,
-                    is_complete,
-                    is_seeder,
-                    meta.awaiting_file_selection,
-                );
+                if total > 0 && meta.size_bytes != total {
+                    meta.size_bytes = total;
+                    self.state_dirty = true;
+                }
 
                 // Update cached name from live bittorrent info if available
-                let name = live
+                if let Some(n) = live
                     .bittorrent
                     .as_ref()
                     .and_then(|bt| bt.info.as_ref())
                     .and_then(|i| i.name.as_deref())
                     .filter(|n| !n.is_empty())
-                    .map(|n| {
-                        if meta.name != n {
-                            meta.name = n.to_string();
-                            self.state_dirty = true;
-                        }
-                        n.to_string()
-                    })
-                    .unwrap_or_else(|| meta.name.clone());
+                {
+                    if meta.name != n {
+                        meta.name = n.to_string();
+                        self.state_dirty = true;
+                    }
+                }
 
-                items.push(TorrentItem {
-                    info_hash: h.clone(),
-                    gid: Some(live.gid),
-                    name,
-                    tags: meta.tags.clone(),
-                    size_bytes: total,
-                    completed_bytes: completed,
-                    uploaded_bytes: uploaded,
-                    download_speed: dl_speed,
-                    upload_speed: ul_speed,
-                    status,
-                    selected_files: meta.selected_files.clone(),
-                    max_download_limit: meta.max_download_limit.clone(),
-                    max_upload_limit: meta.max_upload_limit.clone(),
-                    seed_ratio: meta.seed_ratio.clone(),
-                    seed_time: meta.seed_time.clone(),
-                    is_complete,
-                    awaiting_file_selection: meta.awaiting_file_selection,
-                    error_message: live.error_message,
-                    num_seeders: live.num_seeders,
-                    connections: live.connections,
-                });
+                items.push(build_live_torrent_item(h, meta, live, is_complete));
             } else {
                 // Saved torrent not currently loaded in aria2
-                items.push(TorrentItem {
-                    info_hash: h.clone(),
-                    gid: None,
-                    name: if meta.name.is_empty() { h.clone() } else { meta.name.clone() },
-                    tags: meta.tags.clone(),
-                    size_bytes: 0,
-                    completed_bytes: 0,
-                    uploaded_bytes: 0,
-                    download_speed: 0,
-                    upload_speed: 0,
-                    status: TorrentStatus::StoppedSaved,
-                    selected_files: meta.selected_files.clone(),
-                    max_download_limit: meta.max_download_limit.clone(),
-                    max_upload_limit: meta.max_upload_limit.clone(),
-                    seed_ratio: meta.seed_ratio.clone(),
-                    seed_time: meta.seed_time.clone(),
-                    is_complete: meta.is_complete,
-                    awaiting_file_selection: meta.awaiting_file_selection,
-                    error_message: None,
-                    num_seeders: None,
-                    connections: None,
-                });
+                if meta.size_bytes == 0 {
+                    if let Some(details) = read_archived_torrent_details(&self.base_dir, h) {
+                        if details.total_size > 0 {
+                            meta.size_bytes = details.total_size;
+                            self.state_dirty = true;
+                        }
+                    }
+                }
+                items.push(build_stopped_torrent_item(h, meta));
             }
         }
 
@@ -417,9 +499,6 @@ impl AppWorker {
         for (h, live) in live_by_hash {
             let total = live.total_bytes();
             let completed = live.completed_bytes();
-            let uploaded = live.upload_bytes();
-            let dl_speed = live.download_speed_bps();
-            let ul_speed = live.upload_speed_bps();
             let is_seeder = live.is_seeder();
             let is_complete =
                 (total > 0 && completed >= total) || is_seeder || live.status == "complete";
@@ -437,40 +516,19 @@ impl AppWorker {
                 .or_else(|| self.pending_magnet_tags.remove(&h))
                 .unwrap_or_default();
 
-            let mut new_meta = TorrentMetadata::new(h.clone(), name.clone(), tags.clone(), &global);
+            let mut new_meta = TorrentMetadata::new(h.clone(), name, tags, &global);
             new_meta.is_complete = is_complete;
-            self.state.torrents.insert(h.clone(), new_meta);
+            new_meta.size_bytes = total;
+
+            let item = build_live_torrent_item(&h, &new_meta, live, is_complete);
+            self.state.torrents.insert(h, new_meta);
             self.state_dirty = true;
-
-            let status = TorrentStatus::from_aria2(&live.status, is_complete, is_seeder, false);
-
-            items.push(TorrentItem {
-                info_hash: h,
-                gid: Some(live.gid),
-                name,
-                tags,
-                size_bytes: total,
-                completed_bytes: completed,
-                uploaded_bytes: uploaded,
-                download_speed: dl_speed,
-                upload_speed: ul_speed,
-                status,
-                selected_files: String::new(),
-                max_download_limit: "0".to_string(),
-                max_upload_limit: "0".to_string(),
-                seed_ratio: global.default_seed_ratio.clone(),
-                seed_time: global.default_seed_time.clone(),
-                is_complete,
-                awaiting_file_selection: false,
-                error_message: live.error_message,
-                num_seeders: live.num_seeders,
-                connections: live.connections,
-            });
+            items.push(item);
         }
 
-        // 3. Magnets still fetching metadata (no info_hash yet)
+        // 3. Magnets still fetching metadata (including paused/error so failures are visible)
         for m in magnet_fetching {
-            if m.followed_by.is_some() || (m.status != "active" && m.status != "waiting") {
+            if m.followed_by.is_some() {
                 continue;
             }
             let key = m.info_hash.as_deref().unwrap_or(&m.gid).to_lowercase();
@@ -486,38 +544,26 @@ impl AppWorker {
                 .and_then(|bt| bt.info.as_ref())
                 .and_then(|i| i.name.clone())
                 .unwrap_or_else(|| format!("Magnet ({})", &m.gid[..m.gid.len().min(8)]));
-            let dl_spd = m.download_speed_bps();
-            let ul_spd = m.upload_speed_bps();
-            items.push(TorrentItem {
-                info_hash: key,
-                gid: Some(m.gid),
-                name,
-                tags,
-                size_bytes: 0,
-                completed_bytes: 0,
-                uploaded_bytes: 0,
-                download_speed: dl_spd,
-                upload_speed: ul_spd,
-                status: TorrentStatus::FetchingMetadata,
-                selected_files: String::new(),
-                max_download_limit: "0".to_string(),
-                max_upload_limit: "0".to_string(),
-                seed_ratio: global.default_seed_ratio.clone(),
-                seed_time: global.default_seed_time.clone(),
-                is_complete: false,
-                awaiting_file_selection: false,
-                error_message: m.error_message,
-                num_seeders: m.num_seeders,
-                connections: m.connections,
-            });
+            let status = if m.status == "error" {
+                TorrentStatus::Error
+            } else if m.status == "paused" {
+                TorrentStatus::Paused
+            } else {
+                TorrentStatus::FetchingMetadata
+            };
+            items.push(build_magnet_fetching_item(key, name, tags, &global, m, status));
         }
 
         // Sort alphabetically
         items.sort_by_key(|a| a.name.to_lowercase());
+        self.last_items = items.clone();
 
         if self.state_dirty {
-            let _ = self.state.save(&self.base_dir);
-            self.state_dirty = false;
+            if let Err(e) = self.state.save(&self.base_dir) {
+                log::error!("Failed to save state.json: {:?}", e);
+            } else {
+                self.state_dirty = false;
+            }
         }
 
         let _ = self
@@ -526,6 +572,31 @@ impl AppWorker {
                 items,
                 global_stat,
                 global_limits: self.state.global_limits.clone(),
+                daemon_status: DaemonStatus::Active,
+            })
+            .await;
+    }
+
+    async fn send_disconnected_sync(&mut self, reason: String) {
+        if self.state_dirty {
+            if let Err(e) = self.state.save(&self.base_dir) {
+                log::error!("Failed to save state.json: {:?}", e);
+            } else {
+                self.state_dirty = false;
+            }
+        }
+        let mut items = self.last_items.clone();
+        for item in &mut items {
+            item.download_speed = 0;
+            item.upload_speed = 0;
+        }
+        let _ = self
+            .worker_tx
+            .send(WorkerMessage::SyncUpdate {
+                items,
+                global_stat: GlobalStat::default(),
+                global_limits: self.state.global_limits.clone(),
+                daemon_status: DaemonStatus::Disconnected(reason),
             })
             .await;
     }

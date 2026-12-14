@@ -13,9 +13,9 @@ pub struct Cli {
     #[arg(short = 'd', long = "dir", value_name = "PATH", default_value = ".")]
     pub dir: PathBuf,
 
-    /// aria2c JSON-RPC endpoint URL
-    #[arg(long = "rpc-url", default_value = "http://127.0.0.1:6800/jsonrpc")]
-    pub rpc_url: String,
+    /// Optional aria2c JSON-RPC endpoint URL (auto-selects a free local port if omitted)
+    #[arg(long = "rpc-url", value_name = "URL")]
+    pub rpc_url: Option<String>,
 
     /// Optional aria2c RPC secret token
     #[arg(long = "rpc-secret", value_name = "TOKEN")]

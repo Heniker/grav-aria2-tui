@@ -1,4 +1,8 @@
 use anyhow::{Context, Result, bail};
+use std::collections::hash_map::RandomState;
+use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,9 +14,11 @@ use crate::utils::clean_path;
 
 pub struct ProcessManager {
     pub client: Aria2RpcClient,
+    pub rpc_url: String,
     pub download_dir: PathBuf,
     pub instance_lock: Option<InstanceLock>,
     child: Option<Child>,
+    _os_lock: Option<File>,
 }
 
 impl ProcessManager {
@@ -22,22 +28,35 @@ impl ProcessManager {
         rpc_secret: Option<String>,
         download_dir: &Path,
     ) -> Result<Self> {
+        Self::init_with_options(aria2_bin, Some(rpc_url), rpc_secret, download_dir).await
+    }
+
+    pub async fn init_with_options(
+        aria2_bin: &str,
+        rpc_url: Option<&str>,
+        rpc_secret: Option<String>,
+        download_dir: &Path,
+    ) -> Result<Self> {
         let clean_dir = clean_path(download_dir);
 
-        // Enforce instance lock in the target download directory
+        // Enforce exclusive OS advisory lock and inspect legacy state.json lock
+        let os_lock = AppStateStorage::acquire_os_lock(&clean_dir)?;
         AppStateStorage::check_lock(&clean_dir)?;
 
-        let client = Aria2RpcClient::new(rpc_url.to_string(), rpc_secret.clone());
+        let (resolved_url, port) = resolve_loopback_rpc_url(rpc_url)?;
+        let secret = rpc_secret
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_random_secret);
+
+        let client = Aria2RpcClient::new(resolved_url.clone(), Some(secret.clone()));
         let dir_str = clean_dir.to_string_lossy().to_string();
 
-        // 1. Determine listen port from rpc_url (default 6800)
-        let port = extract_port_from_url(rpc_url).unwrap_or(6800);
-
-        // 2. Build spawn command for dedicated aria2c process
+        // Build spawn command for dedicated aria2c process
         let mut cmd = Command::new(aria2_bin);
         cmd.arg("--enable-rpc=true")
             .arg("--rpc-listen-all=false")
             .arg(format!("--rpc-listen-port={}", port))
+            .arg(format!("--rpc-secret={}", secret))
             .arg(format!("--dir={}", dir_str))
             .arg("--file-allocation=none")
             .arg("--bt-save-metadata=true")
@@ -46,10 +65,6 @@ impl ProcessManager {
             .arg("--quiet=true")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-
-        if let Some(secret) = &rpc_secret {
-            cmd.arg(format!("--rpc-secret={}", secret));
-        }
 
         let child = cmd
             .spawn()
@@ -68,12 +83,14 @@ impl ProcessManager {
 
         let mut mgr = Self {
             client,
+            rpc_url: resolved_url.clone(),
             download_dir: clean_dir,
             instance_lock,
             child: Some(child),
+            _os_lock: Some(os_lock),
         };
 
-        // 3. Poll getVersion until RPC server is ready
+        // Poll getVersion until RPC server is ready
         let mut ready = false;
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -99,7 +116,7 @@ impl ProcessManager {
             mgr.shutdown().await;
             bail!(
                 "Timed out waiting for spawned aria2c RPC server to start at {}",
-                rpc_url
+                resolved_url
             );
         }
 
@@ -112,18 +129,23 @@ impl ProcessManager {
         Ok(mgr)
     }
 
-    #[allow(dead_code)]
-    pub fn child_pid(&self) -> Option<u32> {
-        self.child.as_ref().and_then(|c| c.id())
+    /// Checks if the spawned `aria2c` process has exited unexpectedly.
+    pub fn check_child_exited(&mut self) -> Option<Option<i32>> {
+        if let Some(ref mut c) = self.child {
+            if let Ok(Some(status)) = c.try_wait() {
+                return Some(status.code());
+            }
+        }
+        None
     }
 
     pub async fn shutdown(&mut self) {
-        // Attempt graceful RPC shutdown; only kill the child if it doesn't respond
-        let graceful = tokio::time::timeout(Duration::from_millis(800), self.client.shutdown())
-            .await
-            .is_ok();
-
         if let Some(mut child) = self.child.take() {
+            // Attempt graceful RPC shutdown; only kill the child if it doesn't respond
+            let graceful = tokio::time::timeout(Duration::from_millis(800), self.client.shutdown())
+                .await
+                .is_ok();
+
             if !graceful {
                 let _ = child.kill().await;
             }
@@ -131,6 +153,7 @@ impl ProcessManager {
         }
 
         AppStateStorage::release_lock_on_disk(&self.download_dir);
+        self._os_lock.take();
     }
 }
 
@@ -138,8 +161,60 @@ impl Drop for ProcessManager {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+            AppStateStorage::release_lock_on_disk(&self.download_dir);
         }
-        AppStateStorage::release_lock_on_disk(&self.download_dir);
+        self._os_lock.take();
+    }
+}
+
+fn generate_random_secret() -> String {
+    let mut out = String::with_capacity(32);
+    for idx in 0..4u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(idx);
+        hasher.write_u32(std::process::id());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        hasher.write_u128(nanos);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out.truncate(32);
+    out
+}
+
+fn resolve_loopback_rpc_url(rpc_url: Option<&str>) -> Result<(String, u16)> {
+    match rpc_url {
+        None => {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .context("Failed to bind ephemeral localhost port for aria2c RPC")?;
+            let port = listener
+                .local_addr()
+                .context("Failed to query ephemeral localhost port")?
+                .port();
+            drop(listener);
+            Ok((format!("http://127.0.0.1:{}/jsonrpc", port), port))
+        }
+        Some(url_str) => {
+            let parsed = url::Url::parse(url_str)
+                .with_context(|| format!("Invalid --rpc-url '{}'", url_str))?;
+            if parsed.scheme() != "http" {
+                bail!("--rpc-url must use http:// for the managed local aria2c daemon");
+            }
+            let host = parsed.host_str().unwrap_or("");
+            if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+                bail!(
+                    "--rpc-url host '{}' is not loopback; connecting to external aria2c daemons is unsupported",
+                    host
+                );
+            }
+            let port = parsed
+                .port()
+                .or_else(|| extract_port_from_url(url_str))
+                .unwrap_or(6800);
+            Ok((url_str.to_string(), port))
+        }
     }
 }
 
@@ -167,10 +242,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_port_from_url() {
+    fn test_extract_port_and_resolve_loopback() {
         assert_eq!(extract_port_from_url("http://127.0.0.1:6800/jsonrpc"), Some(6800));
         assert_eq!(extract_port_from_url("http://localhost:8080/jsonrpc"), Some(8080));
         assert_eq!(extract_port_from_url("http://127.0.0.1/jsonrpc"), None);
+
+        let (auto_url, auto_port) = resolve_loopback_rpc_url(None).unwrap();
+        assert!(auto_port > 0);
+        assert!(auto_url.starts_with("http://127.0.0.1:"));
+
+        assert!(resolve_loopback_rpc_url(Some("http://192.168.1.10:6800/jsonrpc")).is_err());
+        assert!(resolve_loopback_rpc_url(Some("https://127.0.0.1:6800/jsonrpc")).is_err());
     }
 
     #[tokio::test]

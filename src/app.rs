@@ -10,11 +10,11 @@ use crate::rpc::GlobalStat;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum TorrentStatus {
     Downloading,
     Seeding,
     Paused,
+    Waiting,
     FetchingMetadata,
     SelectFiles,
     StoppedSaved,
@@ -35,6 +35,8 @@ impl TorrentStatus {
             Self::Error
         } else if status == "paused" {
             Self::Paused
+        } else if status == "waiting" {
+            Self::Waiting
         } else if status == "active" {
             if is_complete || is_seeder {
                 Self::Seeding
@@ -42,10 +44,16 @@ impl TorrentStatus {
                 Self::Downloading
             }
         } else {
-            // "complete", "waiting", or anything else
+            // "complete" or anything else
             Self::StoppedSaved
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonStatus {
+    Active,
+    Disconnected(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -119,46 +127,122 @@ pub struct FileSelectionItem {
 }
 
 // ---------------------------------------------------------------------------
+// TextField – reusable single-line text input with cursor management
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TextField {
+    pub label: &'static str,
+    pub value: String,
+    pub cursor_pos: usize,
+}
+
+impl TextField {
+    pub fn new(label: &'static str, value: impl Into<String>) -> Self {
+        let value = value.into();
+        let cursor_pos = value.chars().count();
+        Self {
+            label,
+            value,
+            cursor_pos,
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor_pos = self.cursor_pos.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        let max_len = self.value.chars().count();
+        self.cursor_pos = (self.cursor_pos + 1).min(max_len);
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor_pos = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor_pos = self.value.chars().count();
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let char_count = self.value.chars().count();
+        self.cursor_pos = self.cursor_pos.min(char_count);
+        let byte_idx = self
+            .value
+            .char_indices()
+            .nth(self.cursor_pos)
+            .map(|(i, _)| i)
+            .unwrap_or(self.value.len());
+        self.value.insert(byte_idx, c);
+        self.cursor_pos += 1;
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let char_count = self.value.chars().count();
+        self.cursor_pos = self.cursor_pos.min(char_count);
+        let byte_idx = self
+            .value
+            .char_indices()
+            .nth(self.cursor_pos)
+            .map(|(i, _)| i)
+            .unwrap_or(self.value.len());
+        self.value.insert_str(byte_idx, &clean);
+        self.cursor_pos += clean.chars().count();
+    }
+
+    pub fn backspace(&mut self) {
+        let char_count = self.value.chars().count();
+        self.cursor_pos = self.cursor_pos.min(char_count);
+        if self.cursor_pos > 0 {
+            self.cursor_pos -= 1;
+            if let Some((byte_idx, _)) = self.value.char_indices().nth(self.cursor_pos) {
+                self.value.remove(byte_idx);
+            }
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let char_count = self.value.chars().count();
+        self.cursor_pos = self.cursor_pos.min(char_count);
+        if self.cursor_pos < char_count {
+            if let Some((byte_idx, _)) = self.value.char_indices().nth(self.cursor_pos) {
+                self.value.remove(byte_idx);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Modal
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum Modal {
     None,
     AddTorrent {
-        path_or_magnet: String,
-        tags: String,
+        path_or_magnet: TextField,
+        tags: TextField,
         active_field: usize, // 0: path/magnet, 1: tags
-        cursor_pos: usize,
     },
     FileSelection {
         info_hash: String,
-        gid: Option<String>,
         files: Vec<FileSelectionItem>,
         selected_index: usize,
     },
     EditTags {
         info_hash: String,
-        tags: String,
-        cursor_pos: usize,
+        tags: TextField,
     },
     TorrentOptions {
         info_hash: String,
-        max_download_limit: String,
-        max_upload_limit: String,
-        seed_ratio: String,
-        seed_time: String,
-        active_field: usize, // 0..3
-        cursor_pos: usize,
+        fields: [TextField; 4],
+        active_field: usize,
     },
     GlobalOptions {
-        max_overall_download_limit: String,
-        max_overall_upload_limit: String,
-        default_seed_ratio: String,
-        default_seed_time: String,
-        active_field: usize, // 0..3
-        cursor_pos: usize,
+        fields: [TextField; 4],
+        active_field: usize,
     },
     DeleteConfirm {
         info_hash: String,
@@ -174,6 +258,36 @@ pub enum Modal {
         message: String,
         is_error: bool,
     },
+}
+
+impl Modal {
+    /// Returns a mutable reference to the currently focused `TextField`, if any.
+    pub fn active_text_field_mut(&mut self) -> Option<&mut TextField> {
+        match self {
+            Modal::AddTorrent {
+                path_or_magnet,
+                tags,
+                active_field,
+            } => {
+                if *active_field == 0 {
+                    Some(path_or_magnet)
+                } else {
+                    Some(tags)
+                }
+            }
+            Modal::EditTags { tags, .. } => Some(tags),
+            Modal::TorrentOptions {
+                fields,
+                active_field,
+                ..
+            }
+            | Modal::GlobalOptions {
+                fields,
+                active_field,
+            } => fields.get_mut(*active_field),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,18 +383,18 @@ pub enum WorkerMessage {
         items: Vec<TorrentItem>,
         global_stat: GlobalStat,
         global_limits: crate::state::GlobalLimitsConfig,
+        daemon_status: DaemonStatus,
     },
     FilesLoaded {
         info_hash: String,
-        gid: Option<String>,
         files: Vec<FileSelectionItem>,
     },
     AutoOpenFileSelection {
         info_hash: String,
-        gid: Option<String>,
         files: Vec<FileSelectionItem>,
     },
     ShowMessage {
+        info_hash: Option<String>,
         title: String,
         message: String,
         is_error: bool,
@@ -297,10 +411,12 @@ pub struct App {
     pub items: Vec<TorrentItem>,
     pub selected_index: usize,
     pub tag_filter_index: usize,
+    active_tag: Option<String>,
     /// Sorted, deduplicated tag list; always starts with "All". Updated on every SyncUpdate.
     tag_cache: Vec<String>,
     pub global_stat: GlobalStat,
     pub global_limits: crate::state::GlobalLimitsConfig,
+    pub daemon_status: DaemonStatus,
     pub modal: Modal,
     pub should_quit: bool,
     pub action_tx: Sender<Action>,
@@ -321,9 +437,11 @@ impl App {
             items: Vec::new(),
             selected_index: 0,
             tag_filter_index: 0,
+            active_tag: None,
             tag_cache: vec!["All".to_string()],
             global_stat: GlobalStat::default(),
             global_limits: crate::state::GlobalLimitsConfig::default(),
+            daemon_status: DaemonStatus::Active,
             modal: Modal::None,
             should_quit: false,
             action_tx,
@@ -334,7 +452,24 @@ impl App {
         }
     }
 
-    /// Rebuilds the sorted tag cache from the current item list.
+    /// Sends an action to the background worker and marks the UI as syncing.
+    pub async fn dispatch_action(&mut self, action: Action) {
+        match self.action_tx.try_send(action) {
+            Ok(()) => {
+                self.is_syncing = true;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(act)) => {
+                if self.action_tx.send(act).await.is_ok() {
+                    self.is_syncing = true;
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                self.is_syncing = false;
+            }
+        }
+    }
+
+    /// Rebuilds the sorted tag cache from the current item list while preserving the active tag.
     fn rebuild_tag_cache(&mut self) {
         let mut set = BTreeSet::new();
         for item in &self.items {
@@ -347,6 +482,22 @@ impl App {
         let mut tags = vec!["All".to_string()];
         tags.extend(set);
         self.tag_cache = tags;
+
+        if let Some(ref current) = self.active_tag {
+            if let Some(pos) = self
+                .tag_cache
+                .iter()
+                .skip(1)
+                .position(|t| t.eq_ignore_ascii_case(current))
+            {
+                self.tag_filter_index = pos + 1;
+            } else {
+                self.active_tag = None;
+                self.tag_filter_index = 0;
+            }
+        } else {
+            self.tag_filter_index = 0;
+        }
     }
 
     /// Returns all available tag filters, starting with "All".
@@ -355,11 +506,11 @@ impl App {
     }
 
     /// Returns the currently-active tag filter, or `None` if showing all.
-    pub fn active_tag_filter(&self) -> Option<String> {
+    pub fn active_tag_filter(&self) -> Option<&str> {
         if self.tag_filter_index == 0 || self.tag_filter_index >= self.tag_cache.len() {
             None
         } else {
-            Some(self.tag_cache[self.tag_filter_index].clone())
+            Some(&self.tag_cache[self.tag_filter_index])
         }
     }
 
@@ -370,7 +521,7 @@ impl App {
             Some(tag) => self
                 .items
                 .iter()
-                .filter(|it| it.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)))
+                .filter(|it| it.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
                 .collect(),
         }
     }
@@ -397,23 +548,36 @@ impl App {
         }
     }
 
+    fn set_tag_filter_index(&mut self, idx: usize) {
+        if self.tag_cache.is_empty() {
+            self.tag_filter_index = 0;
+            self.active_tag = None;
+            return;
+        }
+        self.tag_filter_index = idx % self.tag_cache.len();
+        self.active_tag = if self.tag_filter_index == 0 {
+            None
+        } else {
+            Some(self.tag_cache[self.tag_filter_index].clone())
+        };
+        self.selected_index = 0;
+    }
+
     pub fn next_tag_filter(&mut self) {
-        let len = self.tag_cache.len();
-        if len > 0 {
-            self.tag_filter_index = (self.tag_filter_index + 1) % len;
-            self.selected_index = 0;
+        if !self.tag_cache.is_empty() {
+            self.set_tag_filter_index(self.tag_filter_index + 1);
         }
     }
 
     pub fn prev_tag_filter(&mut self) {
         let len = self.tag_cache.len();
         if len > 0 {
-            self.tag_filter_index = if self.tag_filter_index == 0 {
+            let prev = if self.tag_filter_index == 0 {
                 len - 1
             } else {
                 self.tag_filter_index - 1
             };
-            self.selected_index = 0;
+            self.set_tag_filter_index(prev);
         }
     }
 
@@ -427,6 +591,15 @@ impl App {
     /// Returns true if aria2 is currently executing an operation or waiting for sync.
     pub fn is_working(&self) -> bool {
         self.is_syncing || !self.pending_actions.is_empty()
+    }
+
+    /// Returns true if the UI needs periodic spinner redraws (working or fetching metadata).
+    pub fn has_active_spinner(&self) -> bool {
+        self.is_working()
+            || self
+                .items
+                .iter()
+                .any(|it| it.status == TorrentStatus::FetchingMetadata)
     }
 
     /// Sets a pending action for a torrent info-hash.
@@ -456,9 +629,6 @@ impl App {
         let timeout = Duration::from_secs(8);
         self.pending_actions
             .retain(|_, state| state.created_at.elapsed() < timeout);
-        if self.pending_actions.is_empty() && self.is_syncing {
-            // Let is_syncing stay as whatever worker last indicated
-        }
     }
 
     /// Reconciles pending actions against newly received items from aria2.
@@ -471,23 +641,36 @@ impl App {
             let item = self.items.iter().find(|it| it.info_hash.eq_ignore_ascii_case(hash));
             match state.action {
                 PendingAction::Pausing => {
-                    // Still pausing if item exists and is not paused/stopped
+                    // Clear once paused/stopped, or if item errored/left active state
                     if let Some(it) = item {
-                        it.status != TorrentStatus::Paused && it.status != TorrentStatus::StoppedSaved
+                        matches!(
+                            it.status,
+                            TorrentStatus::Downloading
+                                | TorrentStatus::Seeding
+                                | TorrentStatus::Waiting
+                                | TorrentStatus::FetchingMetadata
+                        )
                     } else {
                         false
                     }
                 }
                 PendingAction::Starting => {
-                    // Still starting if item exists and is not active/downloading/seeding
+                    // Clear once active/waiting/fetching or errored
                     if let Some(it) = item {
-                        it.status != TorrentStatus::Downloading && it.status != TorrentStatus::Seeding
+                        !matches!(
+                            it.status,
+                            TorrentStatus::Downloading
+                                | TorrentStatus::Seeding
+                                | TorrentStatus::Waiting
+                                | TorrentStatus::FetchingMetadata
+                                | TorrentStatus::Error
+                        )
                     } else {
                         false
                     }
                 }
                 PendingAction::Checking => {
-                    // Verify recheck: clear after 2 seconds or once item appears
+                    // Verify recheck: clear after 2 seconds
                     state.created_at.elapsed() < Duration::from_secs(2)
                 }
                 PendingAction::Deleting => {
@@ -508,58 +691,57 @@ impl App {
                 items,
                 global_stat,
                 global_limits,
+                daemon_status,
             } => {
                 self.items = items;
                 self.global_stat = global_stat;
                 self.global_limits = global_limits;
+                self.daemon_status = daemon_status;
                 self.rebuild_tag_cache();
                 self.reconcile_pending_actions();
 
                 // Clamp selection if the filtered list shrank
                 let filtered_count = self.filtered_items().len();
-                if filtered_count > 0 && self.selected_index >= filtered_count {
+                if filtered_count == 0 {
+                    self.selected_index = 0;
+                } else if self.selected_index >= filtered_count {
                     self.selected_index = filtered_count - 1;
                 }
             }
             WorkerMessage::Syncing(is_syncing) => {
                 self.is_syncing = is_syncing;
             }
-            WorkerMessage::FilesLoaded {
-                info_hash,
-                gid,
-                files,
-            } => {
+            WorkerMessage::FilesLoaded { info_hash, files } => {
                 self.is_syncing = false;
                 self.modal = Modal::FileSelection {
                     info_hash,
-                    gid,
                     files,
                     selected_index: 0,
                 };
             }
-            WorkerMessage::AutoOpenFileSelection {
-                info_hash,
-                gid,
-                files,
-            } => {
+            WorkerMessage::AutoOpenFileSelection { info_hash, files } => {
                 self.is_syncing = false;
                 // Only auto-open if no other modal is currently shown
                 if matches!(self.modal, Modal::None) {
                     self.modal = Modal::FileSelection {
                         info_hash,
-                        gid,
                         files,
                         selected_index: 0,
                     };
                 }
             }
             WorkerMessage::ShowMessage {
+                info_hash,
                 title,
                 message,
                 is_error,
             } => {
                 self.is_syncing = false;
-                self.pending_actions.clear();
+                if let Some(ref hash) = info_hash {
+                    self.pending_actions.remove(&hash.to_lowercase());
+                } else {
+                    self.pending_actions.clear();
+                }
                 self.modal = Modal::Message {
                     title,
                     message,
@@ -570,11 +752,20 @@ impl App {
     }
 
     /// Drains all pending messages from the worker channel and applies them to UI state.
-    pub fn process_worker_messages(&mut self) {
-        while let Ok(msg) = self.worker_rx.try_recv() {
-            self.apply_worker_message(msg);
+    /// Returns `false` if the worker channel has disconnected unexpectedly.
+    pub fn process_worker_messages(&mut self) -> bool {
+        loop {
+            match self.worker_rx.try_recv() {
+                Ok(msg) => self.apply_worker_message(msg),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.clean_expired_pending_actions();
+                    return false;
+                }
+            }
         }
         self.clean_expired_pending_actions();
+        true
     }
 }
 
@@ -736,6 +927,7 @@ mod tests {
             items: Vec::new(),
             global_stat: GlobalStat::default(),
             global_limits: custom_limits.clone(),
+            daemon_status: DaemonStatus::Active,
         });
 
         assert_eq!(app.global_limits.max_overall_download_limit, "10M");
@@ -789,6 +981,7 @@ mod tests {
             items: vec![dl_item.clone()],
             global_stat: GlobalStat::default(),
             global_limits: crate::state::GlobalLimitsConfig::default(),
+            daemon_status: DaemonStatus::Active,
         });
         // Must remain pending!
         assert!(app.is_working());
@@ -804,6 +997,7 @@ mod tests {
             items: vec![paused_item],
             global_stat: GlobalStat::default(),
             global_limits: crate::state::GlobalLimitsConfig::default(),
+            daemon_status: DaemonStatus::Active,
         });
         // Now pending action is resolved and cleared!
         assert_eq!(app.pending_action_for("hash_pause"), None);
@@ -856,6 +1050,7 @@ mod tests {
             items: vec![active_item],
             global_stat: GlobalStat::default(),
             global_limits: crate::state::GlobalLimitsConfig::default(),
+            daemon_status: DaemonStatus::Active,
         });
 
         assert_eq!(app.pending_action_for("hash_start"), None);

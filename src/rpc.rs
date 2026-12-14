@@ -6,11 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct VersionInfo {
+    #[allow(dead_code)]
     pub version: String,
-    #[serde(rename = "enabledFeatures", default)]
-    pub enabled_features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -19,15 +17,6 @@ pub struct GlobalStat {
     pub download_speed: String,
     #[serde(rename = "uploadSpeed", default = "default_zero_str")]
     pub upload_speed: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numActive", default = "default_zero_str")]
-    pub num_active: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numWaiting", default = "default_zero_str")]
-    pub num_waiting: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numStopped", default = "default_zero_str")]
-    pub num_stopped: String,
 }
 
 fn default_zero_str() -> String {
@@ -42,8 +31,6 @@ pub struct BittorrentInfo {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct BittorrentStatus {
     pub info: Option<BittorrentInfo>,
-    #[allow(dead_code)]
-    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -51,9 +38,6 @@ pub struct FileInfo {
     pub index: String,
     pub path: String,
     pub length: String,
-    #[allow(dead_code)]
-    #[serde(rename = "completedLength", default = "default_zero_str")]
-    pub completed_length: String,
     #[serde(default)]
     pub selected: String,
 }
@@ -74,29 +58,16 @@ pub struct DownloadStatus {
     pub upload_speed: String,
     #[serde(rename = "infoHash")]
     pub info_hash: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "numPieces")]
-    pub num_pieces: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "pieceLength")]
-    pub piece_length: Option<String>,
     #[serde(rename = "numSeeders")]
     pub num_seeders: Option<String>,
     pub seeder: Option<String>,
     pub connections: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "errorCode")]
-    pub error_code: Option<String>,
     #[serde(rename = "errorMessage")]
     pub error_message: Option<String>,
     #[serde(rename = "followedBy")]
     pub followed_by: Option<Vec<String>>,
-    #[allow(dead_code)]
-    pub following: Option<String>,
     pub bittorrent: Option<BittorrentStatus>,
     pub files: Option<Vec<FileInfo>>,
-    #[allow(dead_code)]
-    pub dir: Option<String>,
 }
 
 impl DownloadStatus {
@@ -130,8 +101,7 @@ pub fn status_keys() -> Value {
     json!([
         "gid", "status", "totalLength", "completedLength", "uploadLength",
         "downloadSpeed", "uploadSpeed", "infoHash", "numSeeders", "seeder",
-        "connections", "errorCode", "errorMessage", "followedBy", "following",
-        "bittorrent", "files", "dir"
+        "connections", "errorMessage", "followedBy", "bittorrent", "files"
     ])
 }
 
@@ -168,25 +138,17 @@ pub struct Aria2RpcClient {
 impl Aria2RpcClient {
     pub fn new(rpc_url: String, rpc_secret: Option<String>) -> Self {
         let client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .build()
-            .unwrap_or_default();
+            .expect("reqwest HTTP client builder should succeed");
         Self {
             client,
             rpc_url,
             rpc_secret,
             req_counter: std::sync::Arc::new(AtomicU64::new(1)),
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn rpc_url(&self) -> &str {
-        &self.rpc_url
-    }
-
-    #[allow(dead_code)]
-    pub fn rpc_secret(&self) -> Option<&str> {
-        self.rpc_secret.as_deref()
     }
 
     async fn call_rpc<T: for<'de> Deserialize<'de>>(
@@ -244,12 +206,13 @@ impl Aria2RpcClient {
         Ok(())
     }
 
-    pub async fn get_global_option(&self) -> Result<Value> {
-        self.call_rpc("aria2.getGlobalOption", vec![]).await
-    }
-
     pub async fn get_global_stat(&self) -> Result<GlobalStat> {
         self.call_rpc("aria2.getGlobalStat", vec![]).await
+    }
+
+    #[cfg(test)]
+    pub async fn get_global_option(&self) -> Result<Value> {
+        self.call_rpc("aria2.getGlobalOption", vec![]).await
     }
 
     pub async fn add_torrent(
@@ -282,7 +245,7 @@ impl Aria2RpcClient {
     }
 
     pub async fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
-        self.call_rpc("aria2.tellStatus", vec![json!(gid)]).await
+        self.call_rpc("aria2.tellStatus", vec![json!(gid), status_keys()]).await
     }
 
     pub async fn get_files(&self, gid: &str) -> Result<Vec<FileInfo>> {
@@ -292,11 +255,6 @@ impl Aria2RpcClient {
     pub async fn change_option(&self, gid: &str, options: Value) -> Result<()> {
         let _: String = self.call_rpc("aria2.changeOption", vec![json!(gid), options]).await?;
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn get_option(&self, gid: &str) -> Result<Value> {
-        self.call_rpc("aria2.getOption", vec![json!(gid)]).await
     }
 
     pub async fn pause(&self, gid: &str) -> Result<()> {
@@ -326,12 +284,6 @@ impl Aria2RpcClient {
 
     pub async fn shutdown(&self) -> Result<()> {
         let _: String = self.call_rpc("aria2.shutdown", vec![]).await?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn force_shutdown(&self) -> Result<()> {
-        let _: String = self.call_rpc("aria2.forceShutdown", vec![]).await?;
         Ok(())
     }
 }
