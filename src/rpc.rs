@@ -1,16 +1,33 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Keys requested from aria2 for status polling.
+/// Omitting `files` avoids serializing thousands of file entries every second for large torrents.
+const STATUS_KEYS: &[&str] = &[
+    "gid",
+    "status",
+    "totalLength",
+    "completedLength",
+    "uploadLength",
+    "downloadSpeed",
+    "uploadSpeed",
+    "infoHash",
+    "numSeeders",
+    "seeder",
+    "connections",
+    "errorMessage",
+    "followedBy",
+    "bittorrent",
+];
+
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct VersionInfo {
+    #[allow(dead_code)]
     pub version: String,
-    #[serde(rename = "enabledFeatures", default)]
-    pub enabled_features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -19,15 +36,6 @@ pub struct GlobalStat {
     pub download_speed: String,
     #[serde(rename = "uploadSpeed", default = "default_zero_str")]
     pub upload_speed: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numActive", default = "default_zero_str")]
-    pub num_active: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numWaiting", default = "default_zero_str")]
-    pub num_waiting: String,
-    #[allow(dead_code)]
-    #[serde(rename = "numStopped", default = "default_zero_str")]
-    pub num_stopped: String,
 }
 
 fn default_zero_str() -> String {
@@ -42,8 +50,6 @@ pub struct BittorrentInfo {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct BittorrentStatus {
     pub info: Option<BittorrentInfo>,
-    #[allow(dead_code)]
-    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -51,9 +57,6 @@ pub struct FileInfo {
     pub index: String,
     pub path: String,
     pub length: String,
-    #[allow(dead_code)]
-    #[serde(rename = "completedLength", default = "default_zero_str")]
-    pub completed_length: String,
     #[serde(default)]
     pub selected: String,
 }
@@ -74,29 +77,15 @@ pub struct DownloadStatus {
     pub upload_speed: String,
     #[serde(rename = "infoHash")]
     pub info_hash: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "numPieces")]
-    pub num_pieces: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "pieceLength")]
-    pub piece_length: Option<String>,
     #[serde(rename = "numSeeders")]
     pub num_seeders: Option<String>,
     pub seeder: Option<String>,
     pub connections: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "errorCode")]
-    pub error_code: Option<String>,
     #[serde(rename = "errorMessage")]
     pub error_message: Option<String>,
     #[serde(rename = "followedBy")]
     pub followed_by: Option<Vec<String>>,
-    #[allow(dead_code)]
-    pub following: Option<String>,
     pub bittorrent: Option<BittorrentStatus>,
-    pub files: Option<Vec<FileInfo>>,
-    #[allow(dead_code)]
-    pub dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,8 +98,6 @@ struct JsonRpcRequest {
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcResponse<T> {
-    #[allow(dead_code)]
-    pub id: Option<Value>,
     pub result: Option<T>,
     pub error: Option<JsonRpcError>,
 }
@@ -121,36 +108,25 @@ pub struct JsonRpcError {
     pub message: String,
 }
 
-#[derive(Clone)]
 pub struct Aria2RpcClient {
     client: Client,
     rpc_url: String,
     rpc_secret: Option<String>,
-    req_counter: std::sync::Arc<AtomicU64>,
+    req_counter: AtomicU64,
 }
 
 impl Aria2RpcClient {
-    pub fn new(rpc_url: String, rpc_secret: Option<String>) -> Self {
+    pub fn new(rpc_url: String, rpc_secret: Option<String>) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .unwrap_or_default();
-        Self {
+            .context("Failed to initialize HTTP client for aria2 RPC")?;
+        Ok(Self {
             client,
             rpc_url,
             rpc_secret,
-            req_counter: std::sync::Arc::new(AtomicU64::new(1)),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn rpc_url(&self) -> &str {
-        &self.rpc_url
-    }
-
-    #[allow(dead_code)]
-    pub fn rpc_secret(&self) -> Option<&str> {
-        self.rpc_secret.as_deref()
+            req_counter: AtomicU64::new(1),
+        })
     }
 
     async fn call_rpc<T: for<'de> Deserialize<'de>>(
@@ -162,7 +138,7 @@ impl Aria2RpcClient {
             params.insert(0, json!(format!("token:{}", secret)));
         }
 
-        let id = self.req_counter.fetch_add(1, Ordering::SeqCst).to_string();
+        let id = self.req_counter.fetch_add(1, Ordering::Relaxed).to_string();
         let payload = JsonRpcRequest {
             jsonrpc: "2.0",
             id,
@@ -176,7 +152,12 @@ impl Aria2RpcClient {
             .json(&payload)
             .send()
             .await
-            .with_context(|| format!("Failed to send RPC request '{}' to {}", method, self.rpc_url))?;
+            .with_context(|| {
+                format!(
+                    "Failed to send RPC request '{}' to {}",
+                    method, self.rpc_url
+                )
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -190,12 +171,20 @@ impl Aria2RpcClient {
             .with_context(|| format!("Failed to parse RPC response for '{}'", method))?;
 
         if let Some(err) = rpc_res.error {
-            bail!("aria2 RPC error ({}) for '{}': {}", err.code, method, err.message);
+            bail!(
+                "aria2 RPC error ({}) for '{}': {}",
+                err.code,
+                method,
+                err.message
+            );
         }
 
         match rpc_res.result {
             Some(res) => Ok(res),
-            None => bail!("aria2 RPC response for '{}' had neither result nor error", method),
+            None => bail!(
+                "aria2 RPC response for '{}' had neither result nor error",
+                method
+            ),
         }
     }
 
@@ -204,7 +193,9 @@ impl Aria2RpcClient {
     }
 
     pub async fn change_global_option(&self, options: Value) -> Result<()> {
-        let _: String = self.call_rpc("aria2.changeGlobalOption", vec![options]).await?;
+        let _: String = self
+            .call_rpc("aria2.changeGlobalOption", vec![options])
+            .await?;
         Ok(())
     }
 
@@ -230,23 +221,34 @@ impl Aria2RpcClient {
     }
 
     pub async fn add_uri(&self, uris: Vec<String>, options: Value) -> Result<String> {
-        self.call_rpc("aria2.addUri", vec![json!(uris), options]).await
+        self.call_rpc("aria2.addUri", vec![json!(uris), options])
+            .await
     }
 
     pub async fn tell_active(&self) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellActive", vec![]).await
+        self.call_rpc("aria2.tellActive", vec![json!(STATUS_KEYS)])
+            .await
     }
 
     pub async fn tell_waiting(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellWaiting", vec![json!(offset), json!(num)]).await
+        self.call_rpc(
+            "aria2.tellWaiting",
+            vec![json!(offset), json!(num), json!(STATUS_KEYS)],
+        )
+        .await
     }
 
     pub async fn tell_stopped(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc("aria2.tellStopped", vec![json!(offset), json!(num)]).await
+        self.call_rpc(
+            "aria2.tellStopped",
+            vec![json!(offset), json!(num), json!(STATUS_KEYS)],
+        )
+        .await
     }
 
     pub async fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
-        self.call_rpc("aria2.tellStatus", vec![json!(gid)]).await
+        self.call_rpc("aria2.tellStatus", vec![json!(gid), json!(STATUS_KEYS)])
+            .await
     }
 
     pub async fn get_files(&self, gid: &str) -> Result<Vec<FileInfo>> {
@@ -254,13 +256,10 @@ impl Aria2RpcClient {
     }
 
     pub async fn change_option(&self, gid: &str, options: Value) -> Result<()> {
-        let _: String = self.call_rpc("aria2.changeOption", vec![json!(gid), options]).await?;
+        let _: String = self
+            .call_rpc("aria2.changeOption", vec![json!(gid), options])
+            .await?;
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn get_option(&self, gid: &str) -> Result<Value> {
-        self.call_rpc("aria2.getOption", vec![json!(gid)]).await
     }
 
     pub async fn pause(&self, gid: &str) -> Result<()> {
@@ -284,7 +283,9 @@ impl Aria2RpcClient {
     }
 
     pub async fn remove_download_result(&self, gid: &str) -> Result<()> {
-        let _: String = self.call_rpc("aria2.removeDownloadResult", vec![json!(gid)]).await?;
+        let _: String = self
+            .call_rpc("aria2.removeDownloadResult", vec![json!(gid)])
+            .await?;
         Ok(())
     }
 
@@ -293,7 +294,6 @@ impl Aria2RpcClient {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub async fn force_shutdown(&self) -> Result<()> {
         let _: String = self.call_rpc("aria2.forceShutdown", vec![]).await?;
         Ok(())

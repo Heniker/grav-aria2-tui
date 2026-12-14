@@ -25,24 +25,56 @@ pub fn clean_path<P: AsRef<Path>>(p: P) -> PathBuf {
 /// Removes surrounding single or double quotes from a string.
 pub fn strip_quotes(s: &str) -> String {
     let trimmed = s.trim();
-    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
-        if trimmed.len() >= 2 {
-            return trimmed[1..trimmed.len() - 1].trim().to_string();
-        }
+        return trimmed[1..trimmed.len() - 1].trim().to_string();
     }
     trimmed.to_string()
 }
 
-/// Extracts a 40-hex-char BitTorrent info-hash from a magnet URI.
-pub fn extract_hash_from_magnet(magnet: &str) -> Option<String> {
-    if let Some(pos) = magnet.find("urn:btih:") {
-        let rest = &magnet[pos + 9..];
-        let hash = rest.split('&').next().unwrap_or(rest);
-        if hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(hash.to_string());
+/// Decodes a 32-character RFC 4648 Base32-encoded 20-byte BitTorrent info-hash to lowercase hex.
+fn decode_base32_btih(s: &str) -> Option<String> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut out_idx = 0;
+
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        buf = (buf << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[out_idx] = (buf >> bits) as u8;
+            out_idx += 1;
         }
+    }
+
+    Some(hex::encode(out))
+}
+
+/// Extracts a BitTorrent v1 info-hash (40-char hex or 32-char Base32) from a magnet URI,
+/// normalized to 40 lowercase hex characters.
+pub fn extract_hash_from_magnet(magnet: &str) -> Option<String> {
+    let lower = magnet.to_ascii_lowercase();
+    let pos = lower.find("urn:btih:")?;
+    let rest = &magnet[pos + 9..];
+    let hash = rest.split('&').next().unwrap_or(rest).trim();
+    if hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(hash.to_ascii_lowercase());
+    }
+    if hash.len() == 32 {
+        return decode_base32_btih(hash);
     }
     None
 }
@@ -76,17 +108,32 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
     }
 }
 
+/// Formats a raw aria2 speed limit option (e.g., "0", "1048576", "5M") for display.
+pub fn format_limit(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        "∞".to_string()
+    } else if let Ok(bytes) = trimmed.parse::<u64>() {
+        format_speed(bytes)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Formats an optional ETA in seconds as a human-readable string.
 pub fn format_eta(seconds: Option<u64>) -> String {
     match seconds {
         None => "∞".to_string(),
         Some(0) => "0s".to_string(),
         Some(s) => {
-            let hours = s / 3600;
+            let days = s / 86_400;
+            let hours = (s % 86_400) / 3600;
             let minutes = (s % 3600) / 60;
             let secs = s % 60;
 
-            if hours > 0 {
+            if days > 0 {
+                format!("{}d {:02}h", days, hours)
+            } else if hours > 0 {
                 format!("{}h {:02}m", hours, minutes)
             } else if minutes > 0 {
                 format!("{}m {:02}s", minutes, secs)
@@ -142,13 +189,23 @@ mod tests {
         );
 
         let uri2 =
-            "magnet:?dn=Test&xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&tr=http://tracker";
+            "magnet:?dn=Test&xt=URN:BTIH:0123456789ABCDEF0123456789ABCDEF01234567&tr=http://tracker";
         assert_eq!(
             extract_hash_from_magnet(uri2),
-            Some("0123456789ABCDEF0123456789ABCDEF01234567".to_string())
+            Some("0123456789abcdef0123456789abcdef01234567".to_string())
         );
 
-        assert_eq!(extract_hash_from_magnet("https://example.com/file.torrent"), None);
+        // RFC 4648 Base32 BTIH (32 chars -> 20 bytes -> 40 lowercase hex chars)
+        let uri_b32 = "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&dn=Base32Test";
+        assert_eq!(
+            extract_hash_from_magnet(uri_b32),
+            Some("0123456789abcdef0123456789abcdef01234567".to_string())
+        );
+
+        assert_eq!(
+            extract_hash_from_magnet("https://example.com/file.torrent"),
+            None
+        );
     }
 
     #[test]
@@ -168,11 +225,20 @@ mod tests {
     }
 
     #[test]
+    fn test_format_limit() {
+        assert_eq!(format_limit("0"), "∞");
+        assert_eq!(format_limit(""), "∞");
+        assert_eq!(format_limit("1048576"), "1.00 MB/s");
+        assert_eq!(format_limit("5M"), "5M");
+    }
+
+    #[test]
     fn test_format_eta() {
         assert_eq!(format_eta(None), "∞");
         assert_eq!(format_eta(Some(0)), "0s");
         assert_eq!(format_eta(Some(45)), "45s");
         assert_eq!(format_eta(Some(125)), "2m 05s");
         assert_eq!(format_eta(Some(3665)), "1h 01m");
+        assert_eq!(format_eta(Some(90_000)), "1d 01h");
     }
 }

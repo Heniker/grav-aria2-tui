@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 fn default_zero() -> String {
     "0".to_string()
@@ -13,7 +14,7 @@ fn default_seed_ratio() -> String {
     "1.0".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalLimitsConfig {
     #[serde(default = "default_zero")]
     pub max_overall_download_limit: String,
@@ -36,7 +37,7 @@ impl Default for GlobalLimitsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentMetadata {
     pub info_hash: String,
     pub name: String,
@@ -85,7 +86,7 @@ impl TorrentMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AppStateStorage {
     #[serde(default)]
     pub global_limits: GlobalLimitsConfig,
@@ -97,40 +98,61 @@ pub struct AppStateStorage {
 pub struct NewTorrentCandidate {
     pub info_hash: String,
     pub name: String,
-    #[allow(dead_code)]
     pub file_path: PathBuf,
     pub selected: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct StartupScanResult {
-    #[allow(dead_code)]
     pub pruned_torrents: Vec<(String, String)>,
     pub new_untracked: Vec<NewTorrentCandidate>,
+}
+
+/// Validates that `name` is a single safe path component directly inside `base_dir`
+/// (rejecting empty names, magnet placeholders, `.torrent`, traversal segments, and separators).
+pub fn safe_payload_path(base_dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty()
+        || name.starts_with("[Magnet]")
+        || name == ".torrent"
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return None;
+    }
+
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+
+    let joined = base_dir.join(name);
+    if joined.parent() == Some(base_dir) {
+        Some(joined)
+    } else {
+        None
+    }
 }
 
 /// Checks if payload files or directory for a torrent exist in base_dir
 pub fn check_torrent_payload_exists(base_dir: &Path, name: &str, info_hash: &str) -> bool {
     // 1. Check using entry name
-    if !name.is_empty() && !name.starts_with("[Magnet]") {
-        let p = base_dir.join(name);
-        if p.exists() {
-            return true;
-        }
+    if safe_payload_path(base_dir, name).is_some_and(|p| p.exists()) {
+        return true;
     }
 
     // 2. Check using bencoded name from .torrent file if available
     let meta_dir = AppStateStorage::torrent_meta_dir(base_dir);
     let torrent_file = meta_dir.join(format!("{}.torrent", info_hash.to_lowercase()));
     if torrent_file.is_file() {
-        if let Ok(bytes) = fs::read(&torrent_file) {
-            if let Some((_, bencode_name)) = parse_torrent_info(&bytes) {
-                if !bencode_name.is_empty() {
-                    let p = base_dir.join(&bencode_name);
-                    if p.exists() {
-                        return true;
-                    }
-                }
+        if let Some(bencode_name) = fs::read(&torrent_file)
+            .ok()
+            .and_then(|bytes| parse_torrent_info(&bytes))
+            .map(|(_, n)| n)
+        {
+            if safe_payload_path(base_dir, &bencode_name).is_some_and(|p| p.exists()) {
+                return true;
             }
         }
     }
@@ -150,8 +172,9 @@ impl AppStateStorage {
     pub fn load(base_dir: &Path) -> Result<Self> {
         let meta_dir = Self::torrent_meta_dir(base_dir);
         if !meta_dir.exists() {
-            fs::create_dir_all(&meta_dir)
-                .with_context(|| format!("Failed to create .torrent metadata dir {:?}", meta_dir))?;
+            fs::create_dir_all(&meta_dir).with_context(|| {
+                format!("Failed to create .torrent metadata dir {:?}", meta_dir)
+            })?;
         }
 
         let path = Self::state_file_path(base_dir);
@@ -172,32 +195,47 @@ impl AppStateStorage {
     pub fn save(&self, base_dir: &Path) -> Result<()> {
         let meta_dir = Self::torrent_meta_dir(base_dir);
         if !meta_dir.exists() {
-            fs::create_dir_all(&meta_dir)
-                .with_context(|| format!("Failed to create .torrent metadata dir {:?}", meta_dir))?;
+            fs::create_dir_all(&meta_dir).with_context(|| {
+                format!("Failed to create .torrent metadata dir {:?}", meta_dir)
+            })?;
         }
 
         let path = Self::state_file_path(base_dir);
         let tmp_path = base_dir.join(".torrent").join("state.json.tmp");
 
-        let json = serde_json::to_string_pretty(self)
-            .context("Failed to serialize app state to JSON")?;
+        let json =
+            serde_json::to_string_pretty(self).context("Failed to serialize app state to JSON")?;
 
-        fs::write(&tmp_path, json)
-            .with_context(|| format!("Failed to write temporary state file {:?}", tmp_path))?;
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .with_context(|| format!("Failed to create temporary state file {:?}", tmp_path))?;
+            file.write_all(json.as_bytes())
+                .with_context(|| format!("Failed to write temporary state file {:?}", tmp_path))?;
+            file.sync_all()
+                .with_context(|| format!("Failed to sync temporary state file {:?}", tmp_path))?;
+        }
 
         if let Err(e) = fs::rename(&tmp_path, &path) {
-            // On Windows rename fails if target exists in some cases, so fallback to copy/remove
-            let _ = fs::copy(&tmp_path, &path);
+            // On Windows rename can fail if target exists, so fall back to copy + cleanup
+            log::debug!("Rename failed for state.json, using fallback copy: {:?}", e);
+            fs::copy(&tmp_path, &path).with_context(|| {
+                format!(
+                    "Failed to copy temporary state file {:?} to {:?}",
+                    tmp_path, path
+                )
+            })?;
             let _ = fs::remove_file(&tmp_path);
-            log::debug!("Used fallback save for state.json: {:?}", e);
         }
 
         Ok(())
     }
 
     /// Synchronizes on startup:
-    /// 1. If torrent exists in state & .torrent exists, but no payload files detected: delete .torrent file and remove from state.
-    /// 2. If new .torrent files exist in .torrent/ that are not in state: returns them as untracked candidates to prompt the user.
+    /// 1. If a completed torrent's payload was manually removed by the user, prune its `.torrent`
+    ///    file and state entry. Incomplete/paused/stopped entries are preserved so `file-allocation=none`
+    ///    or pending downloads are never accidentally wiped.
+    /// 2. If new `.torrent` files exist in `.torrent/` that are not in state, return them as
+    ///    untracked candidates to prompt the user.
     pub fn sync_on_startup(&mut self, base_dir: &Path) -> Result<StartupScanResult> {
         let mut pruned = Vec::new();
         let mut to_remove = Vec::new();
@@ -209,17 +247,20 @@ impl AppStateStorage {
             let torrent_exists = torrent_file.is_file();
             let payload_exists = check_torrent_payload_exists(base_dir, &entry.name, hash);
 
-            if torrent_exists && !payload_exists {
-                // Payload deleted by user -> remove .torrent file and state
+            if torrent_exists && !payload_exists && entry.is_complete {
+                // Completed payload deleted by user -> remove .torrent file and state
                 let _ = fs::remove_file(&torrent_file);
-                let aria2_file = base_dir.join(format!("{}.aria2", entry.name));
-                if aria2_file.is_file() {
-                    let _ = fs::remove_file(&aria2_file);
+                if let Some(aria2_file) =
+                    safe_payload_path(base_dir, &format!("{}.aria2", entry.name))
+                {
+                    if aria2_file.is_file() {
+                        let _ = fs::remove_file(&aria2_file);
+                    }
                 }
                 to_remove.push(hash.clone());
                 pruned.push((hash.clone(), entry.name.clone()));
             } else if !torrent_exists && !payload_exists {
-                // Both missing -> remove from state
+                // Both metadata and payload missing -> remove orphaned state entry
                 to_remove.push(hash.clone());
                 pruned.push((hash.clone(), entry.name.clone()));
             }
@@ -238,42 +279,48 @@ impl AppStateStorage {
         if let Ok(entries) = fs::read_dir(&meta_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() {
-                    if let Some(ext) = path.extension() {
-                        if ext.to_string_lossy().eq_ignore_ascii_case("torrent") {
-                            if let Ok(bytes) = fs::read(&path) {
-                                if let Some((info_hash, name)) = parse_torrent_info(&bytes) {
-                                    let key = info_hash.to_lowercase();
-                                    if !self.torrents.contains_key(&key) {
-                                        let display_name = if name.is_empty() {
-                                            path.file_stem()
-                                                .map(|s| s.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| key.clone())
-                                        } else {
-                                            name
-                                        };
-                                        new_untracked.push(NewTorrentCandidate {
-                                            info_hash: key,
-                                            name: display_name,
-                                            file_path: path.clone(),
-                                            selected: true,
-                                        });
-                                    }
-                                } else if let Some(stem) = path.file_stem() {
-                                    let stem_str = stem.to_string_lossy().to_lowercase();
-                                    if stem_str.len() == 40 && stem_str.chars().all(|c| c.is_ascii_hexdigit()) {
-                                        if !self.torrents.contains_key(&stem_str) {
-                                            new_untracked.push(NewTorrentCandidate {
-                                                info_hash: stem_str.clone(),
-                                                name: stem_str.clone(),
-                                                file_path: path.clone(),
-                                                selected: true,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                if !path.is_file() {
+                    continue;
+                }
+                let is_torrent = path
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("torrent"));
+                if !is_torrent {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+
+                if let Some((info_hash, name)) = parse_torrent_info(&bytes) {
+                    let key = info_hash.to_lowercase();
+                    if !self.torrents.contains_key(&key) {
+                        let display_name = if name.is_empty() {
+                            path.file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| key.clone())
+                        } else {
+                            name
+                        };
+                        new_untracked.push(NewTorrentCandidate {
+                            info_hash: key,
+                            name: display_name,
+                            file_path: path,
+                            selected: true,
+                        });
+                    }
+                } else if let Some(stem) = path.file_stem() {
+                    let stem_str = stem.to_string_lossy().to_lowercase();
+                    if stem_str.len() == 40
+                        && stem_str.chars().all(|c| c.is_ascii_hexdigit())
+                        && !self.torrents.contains_key(&stem_str)
+                    {
+                        new_untracked.push(NewTorrentCandidate {
+                            info_hash: stem_str.clone(),
+                            name: stem_str,
+                            file_path: path,
+                            selected: true,
+                        });
                     }
                 }
             }
@@ -284,8 +331,6 @@ impl AppStateStorage {
             new_untracked,
         })
     }
-
-
 }
 
 /// Copies a .torrent file into <DIR>/.torrent/<info_hash>.torrent
@@ -298,8 +343,12 @@ pub fn archive_torrent_file(source: &Path, base_dir: &Path, info_hash: &str) -> 
     let dest_path = dest_dir.join(dest_filename);
 
     if source != dest_path {
-        fs::copy(source, &dest_path)
-            .with_context(|| format!("Failed to copy torrent file {:?} to {:?}", source, dest_path))?;
+        fs::copy(source, &dest_path).with_context(|| {
+            format!(
+                "Failed to copy torrent file {:?} to {:?}",
+                source, dest_path
+            )
+        })?;
     }
     Ok(dest_path)
 }
@@ -334,6 +383,8 @@ pub fn parse_torrent_info(bytes: &[u8]) -> Option<(String, String)> {
     parser.parse_torrent()
 }
 
+const MAX_BENCODE_DEPTH: usize = 64;
+
 struct BencodeParser<'a> {
     bytes: &'a [u8],
     idx: usize,
@@ -355,22 +406,33 @@ impl<'a> BencodeParser<'a> {
     }
 
     // Skips a complete bencoded value and returns its slice [start..end]
-    fn skip_value(&mut self) -> Option<&'a [u8]> {
+    fn skip_value(&mut self, depth: usize) -> Option<&'a [u8]> {
+        if depth > MAX_BENCODE_DEPTH {
+            return None;
+        }
         let start = self.idx;
         match self.peek()? {
             b'i' => {
                 self.advance();
+                if self.peek() == Some(b'-') {
+                    self.advance();
+                }
+                let mut saw_digit = false;
                 while let Some(b) = self.advance() {
                     if b == b'e' {
-                        return Some(&self.bytes[start..self.idx]);
+                        return saw_digit.then_some(&self.bytes[start..self.idx]);
                     }
+                    if !b.is_ascii_digit() {
+                        return None;
+                    }
+                    saw_digit = true;
                 }
                 None
             }
             b'l' => {
                 self.advance();
                 while self.peek()? != b'e' {
-                    self.skip_value()?;
+                    self.skip_value(depth + 1)?;
                 }
                 self.advance(); // consume 'e'
                 Some(&self.bytes[start..self.idx])
@@ -378,8 +440,8 @@ impl<'a> BencodeParser<'a> {
             b'd' => {
                 self.advance();
                 while self.peek()? != b'e' {
-                    self.skip_value()?; // key
-                    self.skip_value()?; // value
+                    self.skip_value(depth + 1)?; // key
+                    self.skip_value(depth + 1)?; // value
                 }
                 self.advance(); // consume 'e'
                 Some(&self.bytes[start..self.idx])
@@ -400,16 +462,21 @@ impl<'a> BencodeParser<'a> {
 
     fn read_length(&mut self) -> Option<usize> {
         let mut len_str = String::new();
+        let mut saw_colon = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
                 len_str.push(b as char);
                 self.advance();
             } else if b == b':' {
                 self.advance();
+                saw_colon = true;
                 break;
             } else {
                 return None;
             }
+        }
+        if !saw_colon || len_str.is_empty() {
+            return None;
         }
         len_str.parse::<usize>().ok()
     }
@@ -441,28 +508,23 @@ impl<'a> BencodeParser<'a> {
             }
             let key = self.read_byte_string()?;
             if key == b"info" {
-                let start = self.idx;
-                let slice = self.skip_value()?;
+                let slice = self.skip_value(0)?;
                 info_bytes = Some(slice);
 
                 // Parse inside info dictionary to find name
-                let mut info_parser = BencodeParser::new(&self.bytes[start..start + slice.len()]);
+                let mut info_parser = BencodeParser::new(slice);
                 if info_parser.advance() == Some(b'd') {
                     while let Some(b) = info_parser.peek() {
                         if b == b'e' {
                             break;
                         }
                         if let Some(k) = info_parser.read_byte_string() {
-                            if k == b"name.utf-8" {
+                            if k == b"name.utf-8" || (k == b"name" && name.is_none()) {
                                 if let Some(v) = info_parser.read_byte_string() {
                                     name = Some(String::from_utf8_lossy(v).to_string());
                                 }
-                            } else if k == b"name" && name.is_none() {
-                                if let Some(v) = info_parser.read_byte_string() {
-                                    name = Some(String::from_utf8_lossy(v).to_string());
-                                }
-                            } else {
-                                info_parser.skip_value();
+                            } else if info_parser.skip_value(0).is_none() {
+                                break;
                             }
                         } else {
                             break;
@@ -470,7 +532,7 @@ impl<'a> BencodeParser<'a> {
                     }
                 }
             } else {
-                self.skip_value()?;
+                self.skip_value(0)?;
             }
         }
 
@@ -501,7 +563,13 @@ mod tests {
 
     #[test]
     fn test_state_load_save_and_scan() {
-        let temp_dir = std::env::temp_dir().join(format!("grav_aria2_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_aria2_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = fs::create_dir_all(&temp_dir);
 
         // Load initially
@@ -529,7 +597,10 @@ mod tests {
         // Reload state
         let reloaded = AppStateStorage::load(&temp_dir).unwrap();
         assert_eq!(reloaded.global_limits.max_overall_download_limit, "5M");
-        let item = reloaded.torrents.get("aabbccddeeff00112233445566778899aabbccdd").unwrap();
+        let item = reloaded
+            .torrents
+            .get("aabbccddeeff00112233445566778899aabbccdd")
+            .unwrap();
         assert_eq!(item.name, "ArchLinux");
         assert_eq!(item.tags, vec!["linux", "iso"]);
         assert_eq!(item.seed_ratio, "2.0");
@@ -541,7 +612,13 @@ mod tests {
 
     #[test]
     fn test_check_torrent_payload_exists() {
-        let temp_dir = std::env::temp_dir().join(format!("grav_payload_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_payload_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = fs::create_dir_all(&temp_dir);
 
         let hash = "1122334455667788990011223344556677889900";
@@ -566,7 +643,13 @@ mod tests {
 
     #[test]
     fn test_startup_sync_pruning_and_untracked() {
-        let temp_dir = std::env::temp_dir().join(format!("grav_sync_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_sync_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = fs::create_dir_all(&temp_dir);
         let meta_dir = AppStateStorage::torrent_meta_dir(&temp_dir);
         let _ = fs::create_dir_all(&meta_dir);
@@ -590,7 +673,12 @@ mod tests {
         assert!(sync1.pruned_torrents.is_empty());
 
         // Now add it to state (simulating it was downloaded), but do NOT create payload file on disk
-        let mut meta = TorrentMetadata::new(info_hash.clone(), name.clone(), vec![], &state.global_limits);
+        let mut meta = TorrentMetadata::new(
+            info_hash.clone(),
+            name.clone(),
+            vec![],
+            &state.global_limits,
+        );
         meta.is_complete = true;
         state.torrents.insert(info_hash.clone(), meta);
         state.save(&temp_dir).unwrap();
@@ -605,5 +693,99 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
-}
 
+    #[test]
+    fn test_safe_payload_path_rejects_traversal() {
+        let base = Path::new("/tmp/downloads");
+        assert_eq!(
+            safe_payload_path(base, "ubuntu.iso"),
+            Some(base.join("ubuntu.iso"))
+        );
+        assert_eq!(
+            safe_payload_path(base, "My Torrent Folder"),
+            Some(base.join("My Torrent Folder"))
+        );
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".torrent",
+            "[Magnet] test",
+            "../outside",
+            "sub/file.bin",
+            r"sub\file.bin",
+            "/etc/passwd",
+            "bad\0name",
+        ] {
+            assert!(
+                safe_payload_path(base, bad).is_none(),
+                "expected {:?} to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_startup_sync_preserves_incomplete_torrents() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "grav_sync_preserve_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&temp_dir);
+        let meta_dir = AppStateStorage::torrent_meta_dir(&temp_dir);
+        let _ = fs::create_dir_all(&meta_dir);
+
+        let raw_torrent = b"d4:infod4:name4:test12:piece lengthi16384eee";
+        let (info_hash, name) = parse_torrent_info(raw_torrent).unwrap();
+        let torrent_file = meta_dir.join(format!("{}.torrent", info_hash));
+        fs::write(&torrent_file, raw_torrent).unwrap();
+
+        let mut state = AppStateStorage::load(&temp_dir).unwrap();
+        let mut meta = TorrentMetadata::new(
+            info_hash.clone(),
+            name,
+            vec!["queued".to_string()],
+            &state.global_limits,
+        );
+        meta.is_complete = false;
+        state.torrents.insert(info_hash.clone(), meta);
+        state.save(&temp_dir).unwrap();
+
+        let scan = state.sync_on_startup(&temp_dir).unwrap();
+        assert!(scan.pruned_torrents.is_empty());
+        assert!(torrent_file.is_file());
+        assert!(state.torrents.contains_key(&info_hash));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bencode_parser_hardening() {
+        // name.utf-8 takes precedence over name regardless of key order
+        let utf8_after = b"d4:infod4:name8:fallback10:name.utf-87:utf8ok!ee";
+        let (_, name) = parse_torrent_info(utf8_after).unwrap();
+        assert_eq!(name, "utf8ok!");
+
+        let utf8_before = b"d4:infod10:name.utf-87:utf8ok!4:name8:fallbackee";
+        let (_, name2) = parse_torrent_info(utf8_before).unwrap();
+        assert_eq!(name2, "utf8ok!");
+
+        // Deep nesting hits MAX_BENCODE_DEPTH without overflowing the stack
+        let mut deep = Vec::new();
+        deep.extend_from_slice(b"d4:info");
+        deep.extend(std::iter::repeat_n(b'l', 100));
+        deep.extend(std::iter::repeat_n(b'e', 100));
+        deep.push(b'e');
+        assert!(parse_torrent_info(&deep).is_none());
+
+        // Malformed byte-string length without colon
+        assert!(parse_torrent_info(b"d4:infod4:name4").is_none());
+
+        // Malformed integer containing non-digits
+        assert!(parse_torrent_info(b"d4:infod12:piece lengthi12abeee").is_none());
+    }
+}

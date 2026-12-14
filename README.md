@@ -37,7 +37,7 @@ flowchart TD
 ```
 
 - **Clean UI & Background Decoupling**: The UI never blocks on network or disk I/O. Actions are queued to `worker.rs`, and updates stream back through an asynchronous channel.
-- **Embedded aria2c Process Supervision**: When started, `grav-aria2-tui` automatically boots a managed `aria2c` daemon configured for local RPC, sets safe defaults (`file-allocation=none`, `bt-save-metadata=true`), and performs a clean graceful shutdown on exit.
+- **Embedded & External aria2c Support**: On startup, `grav-aria2-tui` connects to an already-running `aria2c` RPC daemon at `--rpc-url` if reachable (leaving it running on exit), or otherwise spawns a managed local `aria2c` daemon with safe defaults (`file-allocation=none`, `bt-save-metadata=true`) and shuts it down cleanly on exit.
 - **Portable, Self-Contained State**: Everything related to the download directory lives inside `<DIR>/.torrent/` — metadata, custom tags, file selection masks, and speed limits are saved in `state.json`.
 
 ---
@@ -149,10 +149,15 @@ grav-aria2-tui --aria2-bin "C:\Tools\aria2\aria2c.exe"
 | `g` | Edit global options & limits |
 | `v` | Force integrity re-check (`check-integrity=true`) and resume |
 | `d` / `Delete` | Remove torrent (keep files or delete data from disk) |
-| `q` | Save state and quit cleanly |
+| `D` (`Shift+d`) | Open remove dialog pre-selected to delete payload data from disk |
+| `q` / `Ctrl+C` | Save state and quit cleanly |
 
 ### Modals & Dialogs
 
+- **Text Input Fields** (Add Torrent, Edit Tags, Per-Torrent Options, Global Options):
+  - `Left` / `Right` / `Home` / `End` (or `Ctrl+A` / `Ctrl+E`): Move cursor.
+  - `Backspace` / `Delete`: Edit around cursor.
+  - `Ctrl+U`: Clear the active field.
 - **Add Torrent Modal**:
   - `Tab` / `Down` / `Up`: Switch between Path/URI field and Tags field.
   - `Enter`: Add torrent.
@@ -210,7 +215,7 @@ src/
 ├── ui.rs        # Ratatui rendering (header, table, status bar, modals)
 ├── rpc.rs       # Type-safe aria2 JSON-RPC client
 ├── process.rs   # aria2c subprocess lifecycle management and graceful shutdown
-├── state.rs     # State persistence, bencode parser (BEP-52 compliant), startup sync
+├── state.rs     # State persistence, BitTorrent v1 bencode parser, path validation, startup sync
 ├── utils.rs     # Format utilities (bytes, speeds, ETA) and path sanitization
 └── cli.rs       # Command-line interface definition (clap derive)
 ```

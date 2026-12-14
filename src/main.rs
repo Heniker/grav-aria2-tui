@@ -1,13 +1,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use crossterm::event::{Event, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use std::io::stdout;
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use futures_util::StreamExt;
+use ratatui::DefaultTerminal;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -30,8 +25,8 @@ use worker::AppWorker;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Respect RUST_LOG; default to silent
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Respect RUST_LOG; default to silent so logs never corrupt the TUI screen.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
 
     let cli = Cli::parse();
 
@@ -54,13 +49,19 @@ async fn main() -> Result<()> {
     let mut state = AppStateStorage::load(&base_dir)
         .with_context(|| format!("Failed to initialize app state in {:?}", meta_dir))?;
 
-    // Startup sync: prune missing payload torrents & detect untracked .torrent files
+    // Startup sync: prune completed missing-payload entries & detect untracked .torrent files
     let startup_scan = state
         .sync_on_startup(&base_dir)
         .context("Failed to synchronize state and .torrent directory on startup")?;
+    if !startup_scan.pruned_torrents.is_empty() {
+        log::info!(
+            "Pruned {} completed torrent(s) whose payload was removed",
+            startup_scan.pruned_torrents.len()
+        );
+    }
 
-    // 3. Spawn the managed aria2c process
-    println!("Spawning aria2c and connecting at {}...", cli.rpc_url);
+    // 3. Connect to existing aria2c daemon or spawn a managed one
+    println!("Connecting to aria2c at {}...", cli.rpc_url);
     let process_mgr = ProcessManager::init(
         &cli.aria2_bin,
         &cli.rpc_url,
@@ -68,40 +69,19 @@ async fn main() -> Result<()> {
         &base_dir,
     )
     .await
-    .context("Failed to initialize or spawn aria2c process")?;
+    .context("Failed to initialize or connect to aria2c process")?;
 
     // 4. Set up channels between the UI and background worker
     let (action_tx, action_rx) = mpsc::channel::<Action>(100);
     let (worker_tx, worker_rx) = mpsc::channel(100);
 
-    let worker = AppWorker {
-        base_dir: base_dir.clone(),
-        process_mgr,
-        state,
-        pending_magnet_tags: std::collections::HashMap::new(),
-        action_rx,
-        worker_tx,
-    };
-
-    tokio::spawn(async move {
+    let worker = AppWorker::new(base_dir.clone(), process_mgr, state, action_rx, worker_tx);
+    let worker_handle = tokio::spawn(async move {
         worker.run().await;
     });
 
-    // 5. Install a panic hook that always restores the terminal
-    let orig_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
-        orig_hook(panic_info);
-    }));
-
-    // 6. Enter alternate screen / raw mode
-    enable_raw_mode().context("Failed to enable terminal raw mode")?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)
-        .context("Failed to enter alternate screen")?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend).context("Failed to create Ratatui terminal")?;
+    // 5. Enter alternate screen / raw mode with automatic panic hook via Ratatui 0.30
+    let mut terminal = ratatui::init();
 
     let mut app = App::new(base_dir, action_tx.clone(), worker_rx);
 
@@ -116,28 +96,21 @@ async fn main() -> Result<()> {
     // Trigger an immediate sync
     let _ = action_tx.send(Action::Refresh).await;
 
-    // 7. Main event + render loop
+    // 6. Main event + render loop
     let res = run_app(&mut terminal, &mut app).await;
 
-    // 8. Restore terminal
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    );
+    // 7. Restore terminal before waiting for graceful aria2c shutdown
+    ratatui::restore();
 
-    // Signal worker to shut down aria2c and wait briefly
+    // Signal worker to save state and shut down managed aria2c cleanly
     let _ = action_tx.send(Action::Quit).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(action_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(6), worker_handle).await;
 
     res
 }
 
-async fn run_app(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    app: &mut App,
-) -> Result<()> {
+async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     // Wait briefly (up to ~300ms) for the initial SyncUpdate so frame 0 does not flash an empty table
     if app.items.is_empty() {
         let _ = tokio::time::timeout(Duration::from_millis(300), async {
@@ -152,19 +125,34 @@ async fn run_app(
         .await;
     }
 
-    while !app.should_quit {
-        // Apply any worker messages before rendering
-        app.process_worker_messages();
+    let mut event_stream = EventStream::new();
 
+    while !app.should_quit {
+        app.process_worker_messages();
         terminal.draw(|f| ui::render(f, app))?;
 
-        if crossterm::event::poll(Duration::from_millis(40))? {
-            if let Event::Key(key) = crossterm::event::read()? {
-                // On Windows, ignore key-release events
-                if key.kind != KeyEventKind::Press {
-                    continue;
+        tokio::select! {
+            maybe_event = event_stream.next() => {
+                match maybe_event {
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                        input::handle_key_event(app, key.code, key.modifiers).await;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        // Next loop iteration redraws for the new size
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
                 }
-                input::handle_key_event(app, key.code, key.modifiers).await;
+            }
+            maybe_msg = app.worker_rx.recv() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        app.apply_worker_message(msg);
+                        app.process_worker_messages();
+                    }
+                    None => break,
+                }
             }
         }
     }
