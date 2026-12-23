@@ -182,6 +182,23 @@ fn extract_port_from_url(url_str: &str) -> Option<u16> {
 }
 
 #[cfg(test)]
+pub async fn test_daemon(dir: &Path) -> (ProcessManager, String) {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("http://{address}/jsonrpc");
+    let mgr = ProcessManager::init("aria2c", &url, None, dir)
+        .await
+        .unwrap();
+    assert!(
+        mgr.is_managed(),
+        "Tests must never modify an existing daemon"
+    );
+    (mgr, url)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -200,20 +217,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_process_spawn_and_shutdown() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "aria2_proc_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&temp_dir);
-
-        let url = "http://127.0.0.1:6891/jsonrpc";
-        let mut mgr = ProcessManager::init("aria2c", url, None, &temp_dir)
-            .await
-            .expect("aria2c should spawn and respond to RPC");
-        assert!(mgr.is_managed());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _) = test_daemon(temp_dir.path()).await;
         assert!(mgr.client.get_version().await.is_ok());
 
         // Verify file-allocation is "none" by default
@@ -224,27 +229,13 @@ mod tests {
         );
 
         mgr.shutdown().await;
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
     async fn test_attach_to_existing_daemon_does_not_kill_it() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "aria2_attach_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&temp_dir);
-
-        let url = "http://127.0.0.1:6892/jsonrpc";
-        let mut owner = ProcessManager::init("aria2c", url, None, &temp_dir)
-            .await
-            .expect("owner aria2c should start");
-        assert!(owner.is_managed());
-
-        let mut attached = ProcessManager::init("aria2c", url, None, &temp_dir)
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (mut owner, url) = test_daemon(temp_dir.path()).await;
+        let mut attached = ProcessManager::init("aria2c", &url, None, temp_dir.path())
             .await
             .expect("second client should attach to running daemon");
         assert!(!attached.is_managed());
@@ -254,6 +245,5 @@ mod tests {
         assert!(owner.client.get_version().await.is_ok());
 
         owner.shutdown().await;
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

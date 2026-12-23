@@ -29,14 +29,14 @@ It orchestrates a local headless `aria2c` instance via JSON-RPC, running all net
 ```mermaid
 flowchart TD
     User["User (Keyboard Input)"] -->|crossterm events| Main["main.rs / input.rs"]
-    Main -->|Action channel| Worker["worker.rs (AppWorker)"]
+    Main -->|Action channel| Worker["worker/mod.rs (AppWorker)"]
     Worker -->|WorkerMessage channel| App["app.rs (App State)"]
     App -->|Render frame| UI["ui.rs (Ratatui TUI)"]
     Worker <-->|JSON-RPC HTTP| Aria2["aria2c (Managed Daemon)"]
     Worker <-->|Atomic JSON I/O| State[".torrent/state.json\n& .torrent/<hash>.torrent"]
 ```
 
-- **Clean UI & Background Decoupling**: The UI never blocks on network or disk I/O. Actions are queued to `worker.rs`, and updates stream back through an asynchronous channel.
+- **Clean UI & Background Decoupling**: The UI never blocks on network or disk I/O. Actions are queued to `worker/mod.rs`, and updates stream back through an asynchronous channel.
 - **Embedded & External aria2c Support**: On startup, `grav-aria2-tui` connects to an already-running `aria2c` RPC daemon at `--rpc-url` if reachable (leaving it running on exit), or otherwise spawns a managed local `aria2c` daemon with safe defaults (`file-allocation=none`, `bt-save-metadata=true`) and shuts it down cleanly on exit.
 - **Portable, Self-Contained State**: Everything related to the download directory lives inside `<DIR>/.torrent/` — metadata, custom tags, file selection masks, and speed limits are saved in `state.json`.
 
@@ -47,7 +47,7 @@ flowchart TD
 ### 🧲 Torrents & Magnet Links
 - **Dual Ingestion**: Add downloads via `.torrent` file paths or `magnet:` URIs.
 - **Automatic Magnet Metadata Archiving**: When a magnet link resolves its metadata from the swarm, `aria2c` saves `<info_hash>.torrent`, which `grav-aria2-tui` automatically moves and archives into `<DIR>/.torrent/`.
-- **Fast Resume / Unverified Seeding**: Completed downloads resume seeding immediately without redundant hash-checking overhead via `bt-seed-unverified`.
+- **Fast resume** uses `bt-seed-unverified` for previously completed torrents when every listed file still has its expected size. Press `v` to check file contents.
 
 ### 📂 Interactive Pre-Download File Selection
 - For multi-file torrents, open the file picker (`f`) to choose exactly which files to download before spending bandwidth.
@@ -64,16 +64,16 @@ flowchart TD
 - **Per-Torrent Limits** (`o`): Set custom download limits, upload limits, target seed ratio, and seed time.
 - **Global Limits** (`g`): Configure global bandwidth caps and default seeding policies applied to all newly added torrents.
 
-### 🔄 Startup Self-Healing & Auto-Import
+### 🔄 Startup & Auto-Import
 - **Untracked File Discovery**: Drop any `.torrent` files directly into `<DIR>/.torrent/`, and `grav-aria2-tui` will prompt on startup to import and start them.
-- **Dead Entry Pruning**: If payload files were moved or deleted outside the application, startup reconciliation cleans up orphan metadata entries.
+- **Missing downloads** stay in the library with their tags and metadata. Reconnect a missing drive before restarting a download. Use `d` to forget an entry manually.
 
 ---
 
 ## Installation & Requirements
 
 ### Prerequisites
-1. **Rust**: Rust 1.75+ toolchain ([rustup.rs](https://rustup.rs/)).
+1. Install stable Rust with [rustup](https://rustup.rs/).
 2. **aria2c**: `aria2c` must be installed and available on your system `PATH` (or specified via `--aria2-bin`).
    - **Linux (Ubuntu/Debian)**: `sudo apt install aria2`
    - **macOS (Homebrew)**: `brew install aria2`
@@ -83,9 +83,10 @@ flowchart TD
 ### Building from Source
 
 ```bash
-git clone https://github.com/your-username/grav-aria2-tui.git
+git clone https://github.com/Heniker/grav-aria2-tui.git
 cd grav-aria2-tui
-cargo build --release
+cargo build --release --locked
+cargo test --locked
 ```
 
 The compiled binary will be located at:
@@ -190,7 +191,6 @@ All state is persisted in a hidden `.torrent/` subfolder inside the target downl
 <DOWNLOAD_DIR>/
 ├── .torrent/
 │   ├── state.json                 <-- State database (metadata, limits, tags)
-│   ├── state.json.tmp             <-- Atomic write staging
 │   ├── <info_hash_1>.torrent      <-- Archived bencoded metadata
 │   └── <info_hash_2>.torrent
 ├── payload_folder_1/
@@ -199,8 +199,17 @@ All state is persisted in a hidden `.torrent/` subfolder inside the target downl
 └── linux-distro.iso
 ```
 
-### Atomic State Persistence
-State updates are written to `state.json.tmp` and atomically renamed over `state.json` (with Windows-compatible file replacement fallbacks). If power is cut mid-write, your state file remains uncorrupted.
+### Torrent copies and aria2 sessions
+
+By default, `aria2.addTorrent` writes a copy named after the hash of the entire uploaded file. The TUI sets `rpc-save-upload-metadata=false` on each upload, including restarts and rechecks. The archive in `.torrent/` uses the BitTorrent info hash. Existing loose uploads are left alone.
+
+This option applies only to uploads from the TUI. Other clients keep the daemon’s defaults. If you use aria2’s `--save-session`, it omits these uploads. Restart them from the TUI’s library instead. New magnets still use `bt-save-metadata` and may briefly create an info-hash file while the TUI archives it.
+
+### Saving and removing downloads
+
+The TUI writes changes to a temporary file alongside `state.json`, syncs it and atomically replaces the previous file. It reports save errors in the UI and retries while changes are pending.
+
+Removing an entry with `d` keeps its payload by default. The delete-data option checks the archived info hash and file list, stops the job in aria2, and removes listed files and empty subdirectories. Unlisted files stay in place. If the archive is unavailable or disagrees with a live download, use remove-only and inspect the files manually.
 
 ---
 
@@ -210,12 +219,18 @@ State updates are written to `state.json.tmp` and atomically renamed over `state
 src/
 ├── main.rs      # CLI parsing, process setup, terminal raw mode, main loop
 ├── app.rs       # Application state (App), modals, torrent models, tag caching
-├── worker.rs    # Tokio background actor: RPC calls, file operations, startup scan
+├── worker/
+│   ├── mod.rs        # Background worker, action dispatch, persistence
+│   ├── downloads.rs  # Add, pause, resume, verify, file selection
+│   ├── sync.rs       # Merge aria2 status with saved state
+│   ├── deletion.rs   # Stop jobs and remove verified payload paths
+│   └── options.rs    # Transfer limits and seeding options
 ├── input.rs     # Keyboard event dispatch for main view and all modal dialogs
 ├── ui.rs        # Ratatui rendering (header, table, status bar, modals)
 ├── rpc.rs       # Type-safe aria2 JSON-RPC client
 ├── process.rs   # aria2c subprocess lifecycle management and graceful shutdown
-├── state.rs     # State persistence, BitTorrent v1 bencode parser, path validation, startup sync
+├── state.rs     # Persistence, bencode parser, startup discovery
+├── state/manifest.rs  # BitTorrent v1 payload paths and lengths
 ├── utils.rs     # Format utilities (bytes, speeds, ETA) and path sanitization
 └── cli.rs       # Command-line interface definition (clap derive)
 ```

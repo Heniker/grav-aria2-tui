@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -261,7 +261,6 @@ pub enum Modal {
 
 #[derive(Debug)]
 pub enum Action {
-    Refresh,
     ToggleStartPause(String),
     BatchStart(Vec<String>),
     BatchPause(Vec<String>),
@@ -304,7 +303,6 @@ pub enum Action {
         torrents: Vec<crate::state::NewTorrentCandidate>,
         start_download: bool,
     },
-    Quit,
 }
 
 // ---------------------------------------------------------------------------
@@ -323,10 +321,6 @@ pub enum WorkerMessage {
         rpc_connected: bool,
     },
     FilesLoaded {
-        info_hash: String,
-        files: Vec<FileSelectionItem>,
-    },
-    AutoOpenFileSelection {
         info_hash: String,
         files: Vec<FileSelectionItem>,
     },
@@ -357,6 +351,7 @@ pub struct App {
     pub default_seed_time: String,
     pub rpc_connected: bool,
     pub modal: Modal,
+    pending_modals: VecDeque<Modal>,
     pub should_quit: bool,
     pub action_tx: Sender<Action>,
     pub worker_rx: Receiver<WorkerMessage>,
@@ -381,6 +376,7 @@ impl App {
             default_seed_time: "0".to_string(),
             rpc_connected: true,
             modal: Modal::None,
+            pending_modals: VecDeque::new(),
             should_quit: false,
             action_tx,
             worker_rx,
@@ -560,20 +556,13 @@ impl App {
                 self.sync_selection();
             }
             WorkerMessage::FilesLoaded { info_hash, files } => {
-                self.modal = Modal::FileSelection {
-                    info_hash,
-                    files,
-                    selected_index: 0,
-                };
-            }
-            WorkerMessage::AutoOpenFileSelection { info_hash, files } => {
-                // Only auto-open if no other modal is currently shown
-                if matches!(self.modal, Modal::None) {
-                    self.modal = Modal::FileSelection {
+                let same_picker = |m: &Modal| matches!(m, Modal::FileSelection { info_hash: h, .. } if *h == info_hash);
+                if !same_picker(&self.modal) && !self.pending_modals.iter().any(same_picker) {
+                    self.show_modal(Modal::FileSelection {
                         info_hash,
                         files,
                         selected_index: 0,
-                    };
+                    });
                 }
             }
             WorkerMessage::ShowMessage {
@@ -581,13 +570,25 @@ impl App {
                 message,
                 is_error,
             } => {
-                self.modal = Modal::Message {
+                self.show_modal(Modal::Message {
                     title,
                     message,
                     is_error,
-                };
+                });
             }
         }
+    }
+
+    fn show_modal(&mut self, modal: Modal) {
+        if matches!(self.modal, Modal::None) {
+            self.modal = modal;
+        } else {
+            self.pending_modals.push_back(modal);
+        }
+    }
+
+    pub fn close_modal(&mut self) {
+        self.modal = self.pending_modals.pop_front().unwrap_or(Modal::None);
     }
 
     /// Drains all pending messages from the worker channel and applies them to UI state.
@@ -763,5 +764,38 @@ mod tests {
         assert_eq!(app.active_tag_filter(), Some("games"));
         assert_eq!(app.filtered_items().len(), 1);
         assert_eq!(app.filtered_items()[0].info_hash, "2");
+    }
+
+    #[test]
+    fn background_dialogs_wait_for_edits_and_open_in_order() {
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let (_, rx) = tokio::sync::mpsc::channel(1);
+        let mut app = App::new(PathBuf::new(), tx, rx);
+        app.modal = Modal::EditTags {
+            info_hash: "a".into(),
+            tags: TextInput::new("draft"),
+        };
+        for hash in ["b", "b", "c"] {
+            app.apply_worker_message(WorkerMessage::FilesLoaded {
+                info_hash: hash.into(),
+                files: vec![],
+            });
+        }
+        app.apply_worker_message(WorkerMessage::ShowMessage {
+            title: "Save".into(),
+            message: "Failed".into(),
+            is_error: true,
+        });
+        assert!(matches!(&app.modal, Modal::EditTags { tags, .. } if tags.value() == "draft"));
+        for hash in ["b", "c"] {
+            app.close_modal();
+            assert!(
+                matches!(&app.modal, Modal::FileSelection { info_hash, .. } if info_hash == hash)
+            );
+        }
+        app.close_modal();
+        assert!(matches!(app.modal, Modal::Message { is_error: true, .. }));
+        app.close_modal();
+        assert!(matches!(app.modal, Modal::None));
     }
 }

@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    // 1. Ensure download dir and .torrent metadata dir exist
+    // 1. Ensure the download directory exists
     if !cli.dir.exists() {
         std::fs::create_dir_all(&cli.dir)
             .with_context(|| format!("Failed to create download directory {:?}", cli.dir))?;
@@ -39,26 +39,13 @@ async fn main() -> Result<()> {
     let canonical = std::fs::canonicalize(&cli.dir).unwrap_or_else(|_| cli.dir.clone());
     let base_dir = clean_path(&canonical);
 
-    let meta_dir = AppStateStorage::torrent_meta_dir(&base_dir);
-    if !meta_dir.exists() {
-        std::fs::create_dir_all(&meta_dir)
-            .with_context(|| format!("Failed to create metadata directory {:?}", meta_dir))?;
-    }
-
     // 2. Load or initialize state.json
-    let mut state = AppStateStorage::load(&base_dir)
-        .with_context(|| format!("Failed to initialize app state in {:?}", meta_dir))?;
+    let state = AppStateStorage::load(&base_dir)
+        .with_context(|| format!("Failed to initialize app state in {:?}", base_dir))?;
 
-    // Startup sync: prune completed missing-payload entries & detect untracked .torrent files
-    let startup_scan = state
-        .sync_on_startup(&base_dir)
-        .context("Failed to synchronize state and .torrent directory on startup")?;
-    if !startup_scan.pruned_torrents.is_empty() {
-        log::info!(
-            "Pruned {} completed torrent(s) whose payload was removed",
-            startup_scan.pruned_torrents.len()
-        );
-    }
+    let new_untracked = state
+        .scan_untracked(&base_dir)
+        .context("Failed to scan .torrent directory on startup")?;
 
     // 3. Connect to existing aria2c daemon or spawn a managed one
     println!("Connecting to aria2c at {}...", cli.rpc_url);
@@ -76,25 +63,20 @@ async fn main() -> Result<()> {
     let (worker_tx, worker_rx) = mpsc::channel(100);
 
     let worker = AppWorker::new(base_dir.clone(), process_mgr, state, action_rx, worker_tx);
-    let worker_handle = tokio::spawn(async move {
-        worker.run().await;
-    });
+    let worker_handle = tokio::spawn(worker.run());
 
     // 5. Enter alternate screen / raw mode with automatic panic hook via Ratatui 0.30
     let mut terminal = ratatui::init();
 
-    let mut app = App::new(base_dir, action_tx.clone(), worker_rx);
+    let mut app = App::new(base_dir, action_tx, worker_rx);
 
     // Show the new-torrents prompt if untracked files were found on startup
-    if !startup_scan.new_untracked.is_empty() {
+    if !new_untracked.is_empty() {
         app.modal = Modal::NewTorrentsFound {
-            torrents: startup_scan.new_untracked,
+            torrents: new_untracked,
             selected_index: 0,
         };
     }
-
-    // Trigger an immediate sync
-    let _ = action_tx.send(Action::Refresh).await;
 
     // 6. Main event + render loop
     let res = run_app(&mut terminal, &mut app).await;
@@ -102,10 +84,13 @@ async fn main() -> Result<()> {
     // 7. Restore terminal before waiting for graceful aria2c shutdown
     ratatui::restore();
 
-    // Signal worker to save state and shut down managed aria2c cleanly
-    let _ = action_tx.send(Action::Quit).await;
-    drop(action_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(6), worker_handle).await;
+    // Closing both channels lets the worker drain pending actions and save
+    // without blocking on a UI that is no longer reading messages.
+    drop(app);
+    tokio::time::timeout(Duration::from_secs(12), worker_handle)
+        .await
+        .context("Worker shutdown timed out. Changes may be unsaved")?
+        .context("Worker task failed")??;
 
     res
 }

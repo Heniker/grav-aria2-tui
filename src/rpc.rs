@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -32,14 +33,22 @@ pub struct VersionInfo {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct GlobalStat {
-    #[serde(rename = "downloadSpeed", default = "default_zero_str")]
-    pub download_speed: String,
-    #[serde(rename = "uploadSpeed", default = "default_zero_str")]
-    pub upload_speed: String,
+    #[serde(rename = "downloadSpeed", default, deserialize_with = "from_string")]
+    pub download_speed: u64,
+    #[serde(rename = "uploadSpeed", default, deserialize_with = "from_string")]
+    pub upload_speed: u64,
 }
 
-fn default_zero_str() -> String {
-    "0".to_string()
+// aria2 serializes counters and booleans as JSON strings.
+fn from_string<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -56,30 +65,32 @@ pub struct BittorrentStatus {
 pub struct FileInfo {
     pub index: String,
     pub path: String,
-    pub length: String,
-    #[serde(default)]
-    pub selected: String,
+    #[serde(deserialize_with = "from_string")]
+    pub length: u64,
+    #[serde(default, deserialize_with = "from_string")]
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DownloadStatus {
     pub gid: String,
     pub status: String,
-    #[serde(rename = "totalLength", default = "default_zero_str")]
-    pub total_length: String,
-    #[serde(rename = "completedLength", default = "default_zero_str")]
-    pub completed_length: String,
-    #[serde(rename = "uploadLength", default = "default_zero_str")]
-    pub upload_length: String,
-    #[serde(rename = "downloadSpeed", default = "default_zero_str")]
-    pub download_speed: String,
-    #[serde(rename = "uploadSpeed", default = "default_zero_str")]
-    pub upload_speed: String,
+    #[serde(rename = "totalLength", default, deserialize_with = "from_string")]
+    pub total_length: u64,
+    #[serde(rename = "completedLength", default, deserialize_with = "from_string")]
+    pub completed_length: u64,
+    #[serde(rename = "uploadLength", default, deserialize_with = "from_string")]
+    pub upload_length: u64,
+    #[serde(rename = "downloadSpeed", default, deserialize_with = "from_string")]
+    pub download_speed: u64,
+    #[serde(rename = "uploadSpeed", default, deserialize_with = "from_string")]
+    pub upload_speed: u64,
     #[serde(rename = "infoHash")]
     pub info_hash: Option<String>,
     #[serde(rename = "numSeeders")]
     pub num_seeders: Option<String>,
-    pub seeder: Option<String>,
+    #[serde(default, deserialize_with = "from_string")]
+    pub seeder: bool,
     pub connections: Option<String>,
     #[serde(rename = "errorMessage")]
     pub error_message: Option<String>,
@@ -207,15 +218,17 @@ impl Aria2RpcClient {
         self.call_rpc("aria2.getGlobalStat", vec![]).await
     }
 
-    pub async fn add_torrent(
-        &self,
-        base64_bytes: &str,
-        uris: Vec<String>,
-        options: Value,
-    ) -> Result<String> {
+    pub async fn add_torrent(&self, bytes: &[u8], mut options: Value) -> Result<String> {
+        use base64::Engine;
+
+        // We archive by info hash. aria2 defaults to writing a second .torrent
+        // named after the hash of the entire upload into the payload directory.
+        // Scope this to our own uploads, including on a shared daemon.
+        options["rpc-save-upload-metadata"] = json!("false");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         self.call_rpc(
             "aria2.addTorrent",
-            vec![json!(base64_bytes), json!(uris), options],
+            vec![Value::String(encoded), json!([]), options],
         )
         .await
     }
@@ -230,22 +243,33 @@ impl Aria2RpcClient {
             .await
     }
 
-    pub async fn tell_waiting(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc(
-            "aria2.tellWaiting",
-            vec![json!(offset), json!(num), json!(STATUS_KEYS)],
-        )
-        .await
+    async fn list_downloads(&self, method: &str) -> Result<Vec<DownloadStatus>> {
+        const PAGE_SIZE: usize = 1000;
+        let mut downloads = Vec::new();
+        loop {
+            let page: Vec<DownloadStatus> = self
+                .call_rpc(
+                    method,
+                    vec![json!(downloads.len()), json!(PAGE_SIZE), json!(STATUS_KEYS)],
+                )
+                .await?;
+            let last = page.len() < PAGE_SIZE;
+            downloads.extend(page);
+            if last {
+                return Ok(downloads);
+            }
+        }
     }
 
-    pub async fn tell_stopped(&self, offset: i64, num: i64) -> Result<Vec<DownloadStatus>> {
-        self.call_rpc(
-            "aria2.tellStopped",
-            vec![json!(offset), json!(num), json!(STATUS_KEYS)],
-        )
-        .await
+    pub async fn tell_waiting(&self) -> Result<Vec<DownloadStatus>> {
+        self.list_downloads("aria2.tellWaiting").await
     }
 
+    pub async fn tell_stopped(&self) -> Result<Vec<DownloadStatus>> {
+        self.list_downloads("aria2.tellStopped").await
+    }
+
+    #[cfg(test)]
     pub async fn tell_status(&self, gid: &str) -> Result<DownloadStatus> {
         self.call_rpc("aria2.tellStatus", vec![json!(gid), json!(STATUS_KEYS)])
             .await
@@ -272,11 +296,6 @@ impl Aria2RpcClient {
         Ok(())
     }
 
-    pub async fn remove(&self, gid: &str) -> Result<()> {
-        let _: String = self.call_rpc("aria2.remove", vec![json!(gid)]).await?;
-        Ok(())
-    }
-
     pub async fn force_remove(&self, gid: &str) -> Result<()> {
         let _: String = self.call_rpc("aria2.forceRemove", vec![json!(gid)]).await?;
         Ok(())
@@ -297,5 +316,34 @@ impl Aria2RpcClient {
     pub async fn force_shutdown(&self) -> Result<()> {
         let _: String = self.call_rpc("aria2.forceShutdown", vec![]).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::test_daemon;
+
+    #[tokio::test]
+    async fn waiting_list_includes_results_after_first_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut mgr, _) = test_daemon(tmp.path()).await;
+        let calls: Vec<_> = (0..1001)
+            .map(|n| {
+                json!({
+                    "methodName": "aria2.addUri",
+                    "params": [[format!("http://127.0.0.1:1/{n}")], {"pause":"true"}]
+                })
+            })
+            .collect();
+        let gids: Vec<Vec<String>> = mgr
+            .client
+            .call_rpc("system.multicall", vec![Value::Array(calls)])
+            .await
+            .unwrap();
+        let waiting = mgr.client.tell_waiting().await.unwrap();
+        assert_eq!(waiting.len(), 1001);
+        assert_eq!(waiting[1000].gid, gids[1000][0]);
+        mgr.shutdown().await;
     }
 }

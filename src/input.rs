@@ -149,7 +149,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             active_field,
         } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Tab | KeyCode::Down => {
                 *active_field = (*active_field + 1) % fields.len();
@@ -181,7 +181,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                             .await;
                     }
                 }
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {
                 handle_text_input_key(&mut fields[*active_field], code, modifiers);
@@ -197,7 +197,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             selected_index,
         } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if !files.is_empty() && *selected_index + 1 < files.len() {
@@ -238,7 +238,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         selected_indices: indices_str,
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {}
         },
@@ -248,7 +248,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
         // -----------------------------------------------------------------
         Modal::EditTags { info_hash, tags } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Enter => {
                 let tag_list = parse_tags(tags.value());
@@ -259,7 +259,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         tags: tag_list,
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {
                 handle_text_input_key(tags, code, modifiers);
@@ -275,7 +275,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             active_field,
         } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Tab | KeyCode::Down => {
                 *active_field = (*active_field + 1) % fields.len();
@@ -294,7 +294,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         time: fields[3].value().trim().to_string(),
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {
                 handle_text_input_key(&mut fields[*active_field], code, modifiers);
@@ -309,7 +309,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             active_field,
         } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Tab | KeyCode::Down => {
                 *active_field = (*active_field + 1) % fields.len();
@@ -327,7 +327,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         time: fields[3].value().trim().to_string(),
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {
                 handle_text_input_key(&mut fields[*active_field], code, modifiers);
@@ -343,7 +343,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             ..
         } => match code {
             KeyCode::Esc | KeyCode::Char('n') => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Char('1') => {
                 *delete_files_from_disk = false;
@@ -362,7 +362,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         delete_files: *delete_files_from_disk,
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {}
         },
@@ -375,7 +375,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
             selected_index,
         } => match code {
             KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if !torrents.is_empty() && *selected_index + 1 < torrents.len() {
@@ -411,7 +411,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         start_download: true,
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             KeyCode::Char('s') => {
                 let selected: Vec<_> = torrents.iter().filter(|t| t.selected).cloned().collect();
@@ -422,7 +422,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
                         start_download: false,
                     })
                     .await;
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {}
         },
@@ -432,7 +432,7 @@ pub async fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifi
         // -----------------------------------------------------------------
         Modal::Message { .. } => match code {
             KeyCode::Enter | KeyCode::Esc => {
-                app.modal = Modal::None;
+                app.close_modal();
             }
             _ => {}
         },

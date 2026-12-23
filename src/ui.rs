@@ -42,8 +42,8 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         )
     };
 
-    let dl_spd = app.global_stat.download_speed.parse::<u64>().unwrap_or(0);
-    let ul_spd = app.global_stat.upload_speed.parse::<u64>().unwrap_or(0);
+    let dl_spd = app.global_stat.download_speed;
+    let ul_spd = app.global_stat.upload_speed;
 
     let left_spans = vec![
         Span::styled(
@@ -646,7 +646,7 @@ fn render_modal(f: &mut Frame, app: &App) {
                     opt1_style,
                 )),
                 Line::from(Span::styled(
-                    " [2] PERMANENTLY DELETE payload data files from disk AND remove torrent",
+                    " [2] Delete files listed in the torrent and remove it",
                     opt2_style,
                 )),
             ]);
@@ -654,7 +654,7 @@ fn render_modal(f: &mut Frame, app: &App) {
 
             let warning = if *delete_files_from_disk {
                 Paragraph::new(Line::from(vec![Span::styled(
-                    " CAUTION: Downloaded files will be permanently erased from your disk! ",
+                    " CAUTION: Listed files will be permanently erased!",
                     Style::default().fg(Color::White).bg(Color::Red),
                 )]))
             } else {
