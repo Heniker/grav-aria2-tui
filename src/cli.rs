@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "grav-aria2-tui",
-    author = "Antigravity",
+    author = "Heniker",
     version,
     about = "BitTorrent TUI management interface for aria2c"
 )]
