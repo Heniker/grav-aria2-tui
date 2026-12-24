@@ -66,17 +66,22 @@ fn decode_base32_btih(s: &str) -> Option<String> {
 /// Extracts a BitTorrent v1 info-hash (40-char hex or 32-char Base32) from a magnet URI,
 /// normalized to 40 lowercase hex characters.
 pub fn extract_hash_from_magnet(magnet: &str) -> Option<String> {
-    let lower = magnet.to_ascii_lowercase();
-    let pos = lower.find("urn:btih:")?;
-    let rest = &magnet[pos + 9..];
-    let hash = rest.split('&').next().unwrap_or(rest).trim();
-    if hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Some(hash.to_ascii_lowercase());
+    let uri = url::Url::parse(magnet).ok()?;
+    if uri.scheme() != "magnet" {
+        return None;
     }
-    if hash.len() == 32 {
-        return decode_base32_btih(hash);
-    }
-    None
+    uri.query_pairs().find_map(|(key, value)| {
+        if !key.eq_ignore_ascii_case("xt") {
+            return None;
+        }
+        let value = value.to_ascii_lowercase();
+        let hash = value.strip_prefix("urn:btih:")?;
+        if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(hash.to_owned())
+        } else {
+            decode_base32_btih(hash)
+        }
+    })
 }
 
 /// Formats a byte count as a human-readable string (B / KB / MB / GB / TB).
@@ -186,6 +191,13 @@ mod tests {
         assert_eq!(
             extract_hash_from_magnet(uri),
             Some("0123456789abcdef0123456789abcdef01234567".to_string())
+        );
+
+        assert_eq!(
+            extract_hash_from_magnet(
+                "magnet:?dn=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            ),
+            None
         );
 
         let uri2 =
